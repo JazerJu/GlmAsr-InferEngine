@@ -1,0 +1,926 @@
+/**
+ * GLM-ASR CUDA Kernels Implementation
+ * Target: RTX 5070 Ti (SM120, Blackwell), CUDA 12.8
+ */
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include <cufft.h>
+#include <cub/cub.cuh>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "../include/types.h"
+
+extern "C" {
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+#endif
+
+#define WARP_SIZE 32
+
+#define CUDA_CHECK(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            fprintf(stderr, "CUDA error at %s:%d: %s\n", __FILE__, __LINE__, \
+                    cudaGetErrorString(err)); \
+            exit(1); \
+        } \
+    } while(0)
+
+// FP4 E2M1 lookup table: 16 values
+__constant__ float fp4_lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+// FP8 E4M3 to float conversion (no NaN, all patterns are numbers)
+// FP8 E4M3: sign(1) + exp(4) + mantissa(3), bias=7
+__device__ __forceinline__ float fp8_to_float_e4m3(uint8_t x) {
+    int sign = (x >> 7) & 1;
+    int exp = (x >> 3) & 0x0F;
+    int mant = x & 0x07;
+    
+    if (exp == 0) {
+        if (mant == 0) return sign ? -0.0f : 0.0f;
+        /* denormal: (-1)^sign * 2^(1-bias) * (mant/8) = mant/8 * 2^-6 */
+        float v = (mant / 8.0f) * 0.015625f;  /* 0.015625 = 2^-6 */
+        return sign ? -v : v;
+    }
+    
+    // FP8 E4M3: value = (1 + mant/8) * 2^(exp - 7)
+    float v = (8.0f + mant) / 8.0f;
+    v *= powf(2.0f, exp - 7);
+    
+    return sign ? -v : v;
+}
+
+/* swizzle_blockscale: apply the same permutation as vLLM's swizzle_blockscale
+ * Scale layout [N, K_blocks] -> [N/128, K_blocks/4, 128, 4, 4] (padded & permuted)
+ * Kernel: each thread reads from original position, writes to swizzled position. */
+__global__ void swizzle_scale_kernel(
+    uint8_t *swizzled,
+    const uint8_t *original,
+    int N, int K_blocks,
+    int N_padded, int K_padded,
+    int N_blocks, int K_blks_padded
+) {
+    int out_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_out = N_padded * K_padded;
+    if (out_idx >= total_out) return;
+
+    int srb = out_idx / (K_padded * 128);
+    int rem = out_idx % (K_padded * 128);
+    int sir = rem / K_padded;
+    int sic = rem % K_padded;
+    int scb = sic / 4;
+    sic = sic % 4;
+
+    int orig_row = srb * 4 + sir;
+    int orig_col = scb * 4 + sic;
+    if (orig_row >= N || orig_col >= K_blocks) {
+        return;
+    }
+    int orig_idx = orig_row * K_blocks + orig_col;
+    swizzled[out_idx] = original[orig_idx];
+}
+
+void swizzle_weight_scale(uint8_t *swizzled, const uint8_t *original,
+                         int N, int K_blocks) {
+    int N_padded = ((N + 127) / 128) * 128;
+    int K_padded = ((K_blocks + 3) / 4) * 4;
+    int N_blocks = N_padded / 128;
+    int K_blks_padded = K_padded / 4;
+    int total = N_padded * K_padded;
+    int blockSize = 256;
+    int gridSize = (total + blockSize - 1) / blockSize;
+    swizzle_scale_kernel<<<gridSize, blockSize>>>(
+        swizzled, original, N, K_blocks, N_padded, K_padded, N_blocks, K_blks_padded);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * FP4 Dequantization: uint8 (2 FP4 values) → bf16
+ * block_scales: FP8 E4M3, one per 16 elements along K dimension
+ * global_scale: additional scale factor
+ * ============================================================================ */
+__global__ void fp4_dequant_kernel(
+    __nv_bfloat16 *out,
+    const uint8_t *packed_w,
+    const uint8_t *block_scales,
+    float global_scale,
+    int rows, int cols
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_elements = rows * cols;
+    
+    if (idx >= total_elements) return;
+    
+    int row = idx / cols;
+    int col = idx % cols;
+    
+    // Each block scale covers 16 elements along K dimension
+    int block_idx = col / 16;
+    int pack_pos = col % 16;  // position within the 16-element block
+    int byte_idx = pack_pos / 2;  // which byte in the packed uint8
+    int nibble = pack_pos % 2;  // 0 = low nibble, 1 = high nibble
+    
+    // Calculate packed weight byte position: [row, col/2]
+    int packed_col = col / 2;
+    uint8_t packed_byte = packed_w[row * ((cols + 1) / 2) + packed_col];
+    
+    // Extract FP4 value (0-15)
+    uint8_t fp4_val;
+    if (nibble == 0) {
+        fp4_val = packed_byte & 0x0F;  // low nibble
+    } else {
+        fp4_val = (packed_byte >> 4) & 0x0F;  // high nibble
+    }
+    
+    // Get FP8 scale for this block
+    float scale = 1.0f;
+    if (block_scales != NULL) {
+        scale = fp8_to_float_e4m3(block_scales[row * ((cols + 15) / 16) + block_idx]);
+    }
+    
+    // Compute final value: fp4 * fp8_scale * global_scale
+    float fp4_val_float = fp4_lut[fp4_val];
+    float final_val = fp4_val_float * scale * global_scale;
+    
+    out[idx] = __float2bfloat16(final_val);
+}
+
+void fp4_dequant_to_bf16(__nv_bfloat16 *out,
+                         const uint8_t *packed_w,
+                         const uint8_t *block_scales,
+                         float global_scale,
+                         int rows, int cols) {
+    int total_elements = rows * cols;
+    int blockSize = 256;
+    int gridSize = (total_elements + blockSize - 1) / blockSize;
+    
+    fp4_dequant_kernel<<<gridSize, blockSize>>>(out, packed_w, block_scales, 
+                                                 global_scale, rows, cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * RMSNorm: out = x / rms * weight, where rms = sqrt(mean(x^2) + eps)
+ * One warp per row, use warp shuffle for reduction
+ * ============================================================================ */
+__global__ void rmsnorm_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *x,
+    const __nv_bfloat16 *weight,
+    float eps, int rows, int dim
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    
+    const __nv_bfloat16 *x_row = x + row * dim;
+    __nv_bfloat16 *out_row = out + row * dim;
+    
+    // Warp-level reduction using shuffle
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += WARP_SIZE) {
+        float val = __bfloat162float(x_row[i]);
+        sum_sq += val * val;
+    }
+    
+    // Warp shuffle reduction
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_down_sync(0xFFFFFFFF, sum_sq, offset);
+    }
+    sum_sq = __shfl_sync(0xFFFFFFFF, sum_sq, 0);
+    
+    // Compute rms
+    float rms = sqrtf(sum_sq / dim + eps);
+    
+    // Apply normalization and weight
+    for (int i = threadIdx.x; i < dim; i += WARP_SIZE) {
+        float val = __bfloat162float(x_row[i]) / rms;
+        float w = __bfloat162float(weight[i]);
+        out_row[i] = __float2bfloat16(val * w);
+    }
+}
+
+void rmsnorm(__nv_bfloat16 *out, const __nv_bfloat16 *x,
+             const __nv_bfloat16 *weight, float eps, int rows, int dim) {
+    int blockSize = WARP_SIZE;  // 32 threads per warp
+    int gridSize = rows;
+    
+    rmsnorm_kernel<<<gridSize, blockSize>>>(out, x, weight, eps, rows, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * LayerNorm: out = (x - mean) / sqrt(var + eps) * weight + bias
+ * ============================================================================ */
+__global__ void layernorm_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *x,
+    const __nv_bfloat16 *weight,
+    const __nv_bfloat16 *bias,
+    float eps, int rows, int dim
+) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+    
+    const __nv_bfloat16 *x_row = x + row * dim;
+    __nv_bfloat16 *out_row = out + row * dim;
+    
+    // Compute mean
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += WARP_SIZE) {
+        sum += __bfloat162float(x_row[i]);
+    }
+    
+    // Warp shuffle reduction for mean
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        sum += __shfl_down_sync(0xFFFFFFFF, sum, offset);
+    }
+    sum = __shfl_sync(0xFFFFFFFF, sum, 0);
+    
+    float mean = sum / dim;
+    
+    // Compute variance: mean((x - mean)^2)
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += WARP_SIZE) {
+        float diff = __bfloat162float(x_row[i]) - mean;
+        sum_sq += diff * diff;
+    }
+    
+    // Warp shuffle reduction for variance
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_down_sync(0xFFFFFFFF, sum_sq, offset);
+    }
+    sum_sq = __shfl_sync(0xFFFFFFFF, sum_sq, 0);
+    
+    float inv_std = 1.0f / sqrtf(sum_sq / dim + eps);
+    
+    // Apply normalization with weight and bias
+    for (int i = threadIdx.x; i < dim; i += WARP_SIZE) {
+        float val = (__bfloat162float(x_row[i]) - mean) * inv_std;
+        float w = __bfloat162float(weight[i]);
+        float b = __bfloat162float(bias[i]);
+        out_row[i] = __float2bfloat16(val * w + b);
+    }
+}
+
+void layernorm(__nv_bfloat16 *out, const __nv_bfloat16 *x,
+               const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
+               float eps, int rows, int dim) {
+    int blockSize = WARP_SIZE;
+    int gridSize = rows;
+    
+    layernorm_kernel<<<gridSize, blockSize>>>(out, x, weight, bias, eps, rows, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * GELU activation: x * 0.5 * (1 + tanh(sqrt(2/pi) * (x + 0.044715*x^3)))
+ * ============================================================================ */
+__global__ void gelu_kernel(__nv_bfloat16 *x, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    
+    float v = __bfloat162float(x[idx]);
+    float tanh_arg = 0.79788456f * (v + 0.044715f * v * v * v);
+    float gelu = 0.5f * v * (1.0f + tanhf(tanh_arg));
+    x[idx] = __float2bfloat16(gelu);
+}
+
+void gelu_inplace(__nv_bfloat16 *x, int n) {
+    int blockSize = 256;
+    int gridSize = (n + blockSize - 1) / blockSize;
+    
+    gelu_kernel<<<gridSize, blockSize>>>(x, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * SiLU activation: x * sigmoid(x)
+ * ============================================================================ */
+__global__ void silu_kernel(__nv_bfloat16 *x, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    
+    float v = __bfloat162float(x[idx]);
+    float sigmoid = 1.0f / (1.0f + expf(-v));
+    x[idx] = __float2bfloat16(v * sigmoid);
+}
+
+void silu_inplace(__nv_bfloat16 *x, int n) {
+    int blockSize = 256;
+    int gridSize = (n + blockSize - 1) / blockSize;
+    
+    silu_kernel<<<gridSize, blockSize>>>(x, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * silu_elementwise_mul: gate = silu(gate) * up
+ * ============================================================================ */
+__global__ void silu_mul_kernel(__nv_bfloat16 *gate, const __nv_bfloat16 *up, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    
+    float g = __bfloat162float(gate[idx]);
+    float u = __bfloat162float(up[idx]);
+    float sigmoid = 1.0f / (1.0f + expf(-g));
+    gate[idx] = __float2bfloat16(g * sigmoid * u);
+}
+
+void silu_elementwise_mul(__nv_bfloat16 *gate, const __nv_bfloat16 *up, int n) {
+    int blockSize = 256;
+    int gridSize = (n + blockSize - 1) / blockSize;
+    
+    silu_mul_kernel<<<gridSize, blockSize>>>(gate, up, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * RoPE for encoder: partial_rotary_factor=0.5, head_dim=64, rotate first 32 dims
+ * freq = 1.0 / (10000^(2i/d)) where d = head_dim * partial_factor
+ * ============================================================================ */
+__global__ void rope_encoder_kernel(
+    __nv_bfloat16 *q, __nv_bfloat16 *k,
+    int seq_len, int num_heads, int head_dim,
+    float partial_factor
+) {
+    int head_idx = blockIdx.x;
+    int seq_idx = blockIdx.y;
+    int dim_idx = threadIdx.x;
+
+    if (head_idx >= num_heads || seq_idx >= seq_len || dim_idx >= head_dim) return;
+
+    /* GLM-ASR encoder RoPE (partial rotary):
+     * rot_dim = head_dim * partial_factor = 32
+     * half    = rot_dim / 2               = 16  (number of (i, i+half) pairs)
+     * inv_freq[i] = 1 / (10000 ^ (2i / rot_dim))  for i = 0..half-1
+     * Rotates dims [0, half) paired with [half, rot_dim).
+     * Dims [rot_dim, head_dim) are left unchanged.
+     * Follows rotate_half convention: new[i] = x[i]*cos - x[i+half]*sin
+     *                                 new[i+half] = x[i+half]*cos + x[i]*sin */
+    int rot_dim = (int)(head_dim * partial_factor);  // 32
+    int half    = rot_dim / 2;                        // 16
+
+    /* Only the first `half` threads do work */
+    if (dim_idx >= half) return;
+
+    float inv_freq = 1.0f / powf(10000.0f, (2.0f * dim_idx) / (float)rot_dim);
+    float theta    = seq_idx * inv_freq;
+    float cos_v    = cosf(theta);
+    float sin_v    = sinf(theta);
+
+    /* Apply to Q */
+    {
+        __nv_bfloat16 *q_head = q + seq_idx * num_heads * head_dim + head_idx * head_dim;
+        float q0 = __bfloat162float(q_head[dim_idx]);
+        float q1 = __bfloat162float(q_head[dim_idx + half]);
+        q_head[dim_idx]        = __float2bfloat16(q0 * cos_v - q1 * sin_v);
+        q_head[dim_idx + half] = __float2bfloat16(q1 * cos_v + q0 * sin_v);
+    }
+
+    /* Apply to K */
+    if (k != NULL) {
+        __nv_bfloat16 *k_head = k + seq_idx * num_heads * head_dim + head_idx * head_dim;
+        float k0 = __bfloat162float(k_head[dim_idx]);
+        float k1 = __bfloat162float(k_head[dim_idx + half]);
+        k_head[dim_idx]        = __float2bfloat16(k0 * cos_v - k1 * sin_v);
+        k_head[dim_idx + half] = __float2bfloat16(k1 * cos_v + k0 * sin_v);
+    }
+}
+
+void rope_encoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
+                 int seq_len, int num_heads, int head_dim,
+                 float partial_factor) {
+    dim3 block(head_dim);
+    dim3 grid(num_heads, seq_len);
+    
+    rope_encoder_kernel<<<grid, block>>>(q, k, seq_len, num_heads, head_dim, partial_factor);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * RoPE for decoder: full rotation, head_dim=128
+ * Applies to ONE buffer (either Q or K) at a time.
+ * buf layout: [seq_len, n_heads, head_dim]
+ * grid: (n_heads, seq_len), block: (head_dim/2)
+ * ============================================================================ */
+__global__ void rope_generic_kernel(
+    __nv_bfloat16 *buf,
+    int pos_offset, int seq_len,
+    int n_heads, int head_dim
+) {
+    int head_idx = blockIdx.x;
+    int seq_idx  = blockIdx.y;
+    int dim_idx  = threadIdx.x;   /* 0 .. head_dim/2 - 1 */
+
+    if (head_idx >= n_heads || seq_idx >= seq_len) return;
+
+    int half_dim = head_dim / 2;
+    if (dim_idx >= half_dim) return;
+
+    float inv_freq = 1.0f / powf(10000.0f, (2.0f * dim_idx) / head_dim);
+    float theta = (seq_idx + pos_offset) * inv_freq;
+    float cos_t = cosf(theta);
+    float sin_t = sinf(theta);
+
+    __nv_bfloat16 *head_ptr = buf + seq_idx * n_heads * head_dim + head_idx * head_dim;
+    float v0 = __bfloat162float(head_ptr[dim_idx]);
+    float v1 = __bfloat162float(head_ptr[dim_idx + half_dim]);
+
+    head_ptr[dim_idx]          = __float2bfloat16(v0 * cos_t - v1 * sin_t);
+    head_ptr[dim_idx + half_dim] = __float2bfloat16(v0 * sin_t + v1 * cos_t);
+}
+
+void rope_decoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
+                 int pos_offset, int seq_len,
+                 int q_heads, int kv_heads, int head_dim) {
+    int half_dim = head_dim / 2;
+    if (q != NULL) {
+        dim3 block(half_dim);
+        dim3 grid(q_heads, seq_len);
+        rope_generic_kernel<<<grid, block>>>(q, pos_offset, seq_len, q_heads, head_dim);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (k != NULL) {
+        dim3 block(half_dim);
+        dim3 grid(kv_heads, seq_len);
+        rope_generic_kernel<<<grid, block>>>(k, pos_offset, seq_len, kv_heads, head_dim);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+/* ============================================================================
+ * Embedding lookup: out[i] = table[ids[i]]
+ * ============================================================================ */
+__global__ void embedding_lookup_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *table,
+    const int *ids, int n, int dim
+) {
+    int i = blockIdx.x;
+    if (i >= n) return;
+    
+    int vocab_id = ids[i];
+    const __nv_bfloat16 *row = table + vocab_id * dim;
+    __nv_bfloat16 *out_row = out + i * dim;
+    
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        out_row[d] = row[d];
+    }
+}
+
+void embedding_lookup(__nv_bfloat16 *out, const __nv_bfloat16 *table,
+                     const int *ids, int n, int dim) {
+    int blockSize = 256;
+    int gridSize = n;
+    
+    embedding_lookup_kernel<<<gridSize, blockSize>>>(out, table, ids, n, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * Residual add: out = a + b (in-place on a)
+ * ============================================================================ */
+__global__ void residual_add_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *a,
+    const __nv_bfloat16 *b, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    
+    float av = __bfloat162float(a[idx]);
+    float bv = __bfloat162float(b[idx]);
+    out[idx] = __float2bfloat16(av + bv);
+}
+
+void residual_add(__nv_bfloat16 *out, const __nv_bfloat16 *a,
+                 const __nv_bfloat16 *b, int n) {
+    int blockSize = 256;
+    int gridSize = (n + blockSize - 1) / blockSize;
+    
+    residual_add_kernel<<<gridSize, blockSize>>>(out, a, b, n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * Concat 4 frames: [seq, dim] → [seq/4, dim*4]
+ * Concatenate 4 consecutive frames into one
+ * ============================================================================ */
+__global__ void concat_4frames_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *in,
+    int seq_len, int dim
+) {
+    int out_seq = blockIdx.x;
+    int in_seq_base = out_seq * 4;
+    if (in_seq_base + 3 >= seq_len) return;
+
+    __nv_bfloat16 *out_base = out + (size_t)out_seq * 4 * dim;
+    for (int frame = 0; frame < 4; frame++) {
+        const __nv_bfloat16 *in_frame = in + (size_t)(in_seq_base + frame) * dim;
+        __nv_bfloat16 *out_frame = out_base + frame * dim;
+        for (int d = threadIdx.x; d < dim; d += blockDim.x)
+            out_frame[d] = in_frame[d];
+    }
+}
+
+void concat_4frames(__nv_bfloat16 *out, const __nv_bfloat16 *in,
+                   int seq_len, int dim) {
+    int out_seq_len = seq_len / 4;
+    concat_4frames_kernel<<<out_seq_len, 256>>>(out, in, seq_len, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* ============================================================================
+ * BF16 Linear: Y[M,N] = X[M,K] @ W[N,K]^T + bias
+ * Row-major layout. cuBLAS: interpret as col-major transposed
+ * ============================================================================ */
+
+// Add bias kernel definition
+__global__ void add_bias_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *bias, int M, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * N) return;
+    
+    int m = idx / N;
+    int n = idx % N;
+    
+    float val = __bfloat162float(out[idx]);
+    float b = __bfloat162float(bias[n]);
+    out[idx] = __float2bfloat16(val + b);
+}
+
+void bf16_linear(cublasHandle_t handle,
+                 __nv_bfloat16 *out,
+                 const __nv_bfloat16 *x, const __nv_bfloat16 *w,
+                 const __nv_bfloat16 *bias,
+                 int M, int N, int K) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    
+    // cuBLAS is column-major, so we transpose the operation
+    // Y[M,N] = X[M,K] @ W[N,K]^T -> col-major: C[N,M] = B[K,M] @ A[N,K]^T
+    // In row-major: C^T = (A[K,N])^T @ (B[K,M])^T = A[N,K] @ B[K,M]
+    // So we call: cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, ...)
+    
+    cublasStatus_t status = cublasGemmEx(
+        handle,
+        CUBLAS_OP_T,           // Transpose W: W[N,K] -> W[K,N]
+        CUBLAS_OP_N,           // No transpose X: X[M,K]
+        N, M, K,               // N, M, K
+        &alpha,
+        w, CUDA_R_16BF, K,     // W[K,N] in bf16
+        x, CUDA_R_16BF, K,     // X[M,K] in bf16
+        &beta,
+        out, CUDA_R_16BF, N,   // Y[M,N] in bf16
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT
+    );
+    
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "cuBLAS error in bf16_linear\n");
+        exit(1);
+    }
+    
+    // Add bias if provided
+    if (bias != NULL) {
+        int blockSize = 256;
+        int gridSize = (M * N + blockSize - 1) / blockSize;
+        
+        // Each thread handles one element: out[m,n] += bias[n]
+        add_bias_kernel<<<gridSize, blockSize>>>(out, bias, M, N);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+/* ============================================================================
+ * FP4 Linear: FP4 weight GEMM
+ * ============================================================================ */
+
+// Pre-quant scale kernel definition
+__global__ void apply_prequant_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *x,
+    const __nv_bfloat16 *pre_quant_scale,
+    int M, int K
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * K) return;
+    
+    int m = idx / K;
+    int k = idx % K;
+    
+    float val = __bfloat162float(x[idx]);
+    float scale = __bfloat162float(pre_quant_scale[k]);
+    out[idx] = __float2bfloat16(val * scale);
+}
+
+void fp4_linear(cublasHandle_t handle,
+                __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
+                const __nv_bfloat16 *x,
+                const uint8_t *w_packed, const uint8_t *w_scales,
+                float w_global_scale,
+                const __nv_bfloat16 *pre_quant_scale,
+                const __nv_bfloat16 *bias,
+                int M, int N, int K) {
+    const __nv_bfloat16 *x_to_use = x;
+
+    if (pre_quant_scale != NULL) {
+        /* Write pre-scaled input into dequant_buf after the N*K weight region.
+         * dequant_buf is allocated as dec_ffn*dec_hidden = 6144*2048 elements.
+         * Largest weight region is down_proj: N*K = 2048*6144 (no pre_quant_scale).
+         * For o_proj: N*K = 2048*2048, M*K = seq_len*2048 — total fits in 6144*2048. */
+        __nv_bfloat16 *prequant_tmp = dequant_buf + (size_t)N * K;
+        int total = M * K;
+        apply_prequant_kernel<<<(total+255)/256, 256>>>(prequant_tmp, x, pre_quant_scale, M, K);
+        CUDA_CHECK(cudaGetLastError());
+        x_to_use = prequant_tmp;
+    }
+
+    fp4_dequant_to_bf16(dequant_buf, w_packed, w_scales, w_global_scale, N, K);
+    bf16_linear(handle, out, x_to_use, dequant_buf, bias, M, N, K);
+}
+
+/* ============================================================================
+ * LM Head Argmax: Compute logits for ONE position, return argmax
+ * logits[v] = dot(hidden[dim], lm_weight[v, dim])
+ * ============================================================================ */
+
+// Compute logits kernel
+__global__ void compute_logits_kernel(
+    float *logits,
+    const __nv_bfloat16 *hidden,
+    const __nv_bfloat16 *lm_weight,
+    int dim, int vocab_size
+) {
+    int v = blockIdx.x;
+    if (v >= vocab_size) return;
+    
+    const __nv_bfloat16 *weight_row = lm_weight + v * dim;
+    
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float h = __bfloat162float(hidden[d]);
+        float w = __bfloat162float(weight_row[d]);
+        dot += h * w;
+    }
+    
+    // Warp reduction
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        dot += __shfl_down_sync(0xFFFFFFFF, dot, offset);
+    }
+    
+    if (threadIdx.x == 0) {
+        logits[v] = dot;
+    }
+}
+
+// Find argmax kernel
+__global__ void find_argmax_kernel(const float *logits, int *out_token, int vocab_size) {
+    float max_val = -1e20f;
+    int max_idx = 0;
+    
+    for (int i = 0; i < vocab_size; i++) {
+        if (logits[i] > max_val) {
+            max_val = logits[i];
+            max_idx = i;
+        }
+    }
+    
+    *out_token = max_idx;
+}
+
+void lm_head_argmax(const __nv_bfloat16 *hidden,
+                    const __nv_bfloat16 *lm_weight,
+                    int dim, int vocab_size, int *out_token) {
+    float *d_logits;
+    CUDA_CHECK(cudaMalloc(&d_logits, vocab_size * sizeof(float)));
+
+    /* 32 threads per block = one warp, so the warp-shuffle reduction is correct.
+     * Each thread accumulates dim/32 elements then the warp reduces to thread 0. */
+    compute_logits_kernel<<<vocab_size, 32>>>(d_logits, hidden, lm_weight, dim, vocab_size);
+    CUDA_CHECK(cudaGetLastError());
+
+    /* out_token is a CPU pointer; write to a GPU buffer then copy back */
+    int *d_out;
+    CUDA_CHECK(cudaMalloc(&d_out, sizeof(int)));
+    find_argmax_kernel<<<1, 1>>>(d_logits, d_out, vocab_size);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(out_token, d_out, sizeof(int), cudaMemcpyDeviceToHost));
+
+    CUDA_CHECK(cudaFree(d_logits));
+    CUDA_CHECK(cudaFree(d_out));
+}
+
+/* ============================================================================
+ * KV Cache Allocation/Free
+ * ============================================================================ */
+void kv_cache_alloc(KVCache *kv, const ModelConfig *cfg, int max_seq) {
+    kv->seq_len = 0;
+    kv->max_seq = max_seq;
+    
+    int kv_heads = cfg->dec_kv_heads;
+    int head_dim = cfg->dec_head_dim;
+    
+    /* +1 for NULL sentinel so kv_cache_free's loop terminates correctly */
+    kv->layers = (LayerKV *)calloc(cfg->dec_layers + 1, sizeof(LayerKV));
+    
+    for (int l = 0; l < cfg->dec_layers; l++) {
+        size_t k_size = kv_heads * max_seq * head_dim * sizeof(__nv_bfloat16);
+        
+        CUDA_CHECK(cudaMalloc(&kv->layers[l].k.data, k_size));
+        CUDA_CHECK(cudaMalloc(&kv->layers[l].v.data, k_size));
+        
+        kv->layers[l].k.dtype = DTYPE_BF16;
+        kv->layers[l].k.ndim = 4;
+        kv->layers[l].k.shape[0] = 1;  // batch
+        kv->layers[l].k.shape[1] = kv_heads;
+        kv->layers[l].k.shape[2] = max_seq;
+        kv->layers[l].k.shape[3] = head_dim;
+        kv->layers[l].k.nbytes = k_size;
+        
+        kv->layers[l].v.dtype = DTYPE_BF16;
+        kv->layers[l].v.ndim = 4;
+        kv->layers[l].v.shape[0] = 1;
+        kv->layers[l].v.shape[1] = kv_heads;
+        kv->layers[l].v.shape[2] = max_seq;
+        kv->layers[l].v.shape[3] = head_dim;
+        kv->layers[l].v.nbytes = k_size;
+    }
+}
+
+void kv_cache_free(KVCache *kv) {
+    if (kv->layers == NULL) return;
+    
+    for (int l = 0; kv->layers[l].k.data != NULL; l++) {
+        CUDA_CHECK(cudaFree(kv->layers[l].k.data));
+        CUDA_CHECK(cudaFree(kv->layers[l].v.data));
+    }
+    
+    free(kv->layers);
+    kv->layers = NULL;
+    kv->seq_len = 0;
+    kv->max_seq = 0;
+}
+
+__global__ void extract_conv_weight_slice(
+    __nv_bfloat16 *dst, const __nv_bfloat16 *src,
+    int out_ch, int in_ch, int kernel_size, int k
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= out_ch * in_ch) return;
+    int oc = idx / in_ch;
+    int ic = idx % in_ch;
+    dst[idx] = src[oc * in_ch * kernel_size + ic * kernel_size + k];
+}
+
+__global__ void add_bias_2d_kernel(__nv_bfloat16 *data, const __nv_bfloat16 *bias,
+                                   int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * cols) return;
+    int r = idx / cols;
+    float v = __bfloat162float(data[idx]) + __bfloat162float(bias[r]);
+    data[idx] = __float2bfloat16(v);
+}
+
+__global__ void strided_copy_kernel(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
+                                     int channels, int out_len, int in_len,
+                                     int stride, int offset) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= channels * out_len) return;
+    int c = idx / out_len;
+    int f = idx % out_len;
+    int src_f = f * stride + offset;
+    dst[c * out_len + f] = (src_f >= 0 && src_f < in_len) ? src[c * in_len + src_f] : __float2bfloat16(0.0f);
+}
+
+void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
+                    const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
+                    int in_ch, int out_ch, int seq_len, int kernel_size,
+                    int stride, int padding) {
+    int out_len = (seq_len + 2 * padding - kernel_size) / stride + 1;
+
+    fprintf(stderr, "conv1d: in_ch=%d out_ch=%d seq=%d kernel=%d stride=%d pad=%d out_len=%d\n",
+            in_ch, out_ch, seq_len, kernel_size, stride, padding, out_len);
+
+    cublasHandle_t handle;
+    cublasCreate(&handle);
+    fprintf(stderr, "  cublas created\n");
+
+    __nv_bfloat16 *shifted = NULL;
+    cudaMalloc(&shifted, in_ch * out_len * sizeof(__nv_bfloat16));
+    fprintf(stderr, "  shifted alloc: %zu bytes\n", in_ch * out_len * sizeof(__nv_bfloat16));
+
+    cudaMemset(out, 0, out_ch * out_len * sizeof(__nv_bfloat16));
+    fprintf(stderr, "  out memset done\n");
+
+    __nv_bfloat16 *w_slice = NULL;
+    cudaMalloc(&w_slice, out_ch * in_ch * sizeof(__nv_bfloat16));
+    fprintf(stderr, "  w_slice alloc: %zu bytes\n", out_ch * in_ch * sizeof(__nv_bfloat16));
+
+    float alpha = 1.0f, beta;
+    for (int k = 0; k < kernel_size; k++) {
+        fprintf(stderr, "  kernel k=%d\n", k);
+        int src_offset = k - padding;
+        int n = in_ch * out_len;
+        strided_copy_kernel<<<(n+255)/256, 256>>>(
+            shifted, input, in_ch, out_len, seq_len, stride, src_offset);
+        cudaDeviceSynchronize();
+        cudaError_t err = cudaGetLastError();
+        fprintf(stderr, "  strided_copy err: %s\n", cudaGetErrorString(err));
+
+        {
+            int wn = out_ch * in_ch;
+            extract_conv_weight_slice<<<(wn+255)/256, 256>>>(
+                w_slice, weight, out_ch, in_ch, kernel_size, k);
+        }
+        cudaDeviceSynchronize();
+        err = cudaGetLastError();
+        fprintf(stderr, "  extract_weight err: %s\n", cudaGetErrorString(err));
+
+        beta = (k == 0) ? 0.0f : 1.0f;
+
+        cublasStatus_t st = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                     out_len, out_ch, in_ch,
+                     &alpha,
+                     shifted, CUDA_R_16BF, out_len,
+                     w_slice, CUDA_R_16BF, in_ch,
+                     &beta,
+                     out, CUDA_R_16BF, out_len,
+                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        fprintf(stderr, "  GEMM k=%d status=%d\n", k, st);
+        cudaDeviceSynchronize();
+    }
+    cudaFree(w_slice);
+    fprintf(stderr, "  w_slice freed\n");
+    fflush(stderr);
+
+    if (bias) {
+        int total = out_ch * out_len;
+        add_bias_2d_kernel<<<(total+255)/256, 256>>>(out, bias, out_ch, out_len);
+    }
+
+    cudaFree(shifted);
+    fprintf(stderr, "  shifted freed\n");
+    fflush(stderr);
+    cublasDestroy(handle);
+    fprintf(stderr, "  cublas destroyed\n");
+    fflush(stderr);
+}
+
+__global__ void transpose_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *in,
+                                  int rows, int cols) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * cols) return;
+    int r = idx / cols;
+    int c = idx % cols;
+    out[c * rows + r] = in[r * cols + c];
+}
+
+void transpose_2d(__nv_bfloat16 *out, const __nv_bfloat16 *in,
+                  int rows, int cols) {
+    int n = rows * cols;
+    transpose_kernel<<<(n+255)/256, 256>>>(out, in, rows, cols);
+}
+
+__global__ void softmax_kernel(__nv_bfloat16 *data, int rows, int cols) {
+    int row = blockIdx.x;
+    if (row >= rows) return;
+
+    __nv_bfloat16 *r = data + row * cols;
+    float max_v = -1e20f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float v = __bfloat162float(r[j]);
+        if (v > max_v) max_v = v;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        max_v = fmaxf(max_v, __shfl_down_sync(0xffffffff, max_v, off));
+    max_v = __shfl_sync(0xffffffff, max_v, 0);
+
+    float sum_v = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        float v = expf(__bfloat162float(r[j]) - max_v);
+        r[j] = __float2bfloat16(v);
+        sum_v += v;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        sum_v += __shfl_down_sync(0xffffffff, sum_v, off);
+    sum_v = __shfl_sync(0xffffffff, sum_v, 0);
+
+    float inv_sum = 1.0f / (sum_v + 1e-9f);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x)
+        r[j] = __float2bfloat16(__bfloat162float(r[j]) * inv_sum);
+}
+
+void softmax_inplace(__nv_bfloat16 *data, int rows, int cols) {
+    softmax_kernel<<<rows, 32>>>(data, rows, cols);
+}
+
+} /* extern "C" */

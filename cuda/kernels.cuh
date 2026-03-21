@@ -1,0 +1,105 @@
+#ifndef GLMASR_KERNELS_CUH
+#define GLMASR_KERNELS_CUH
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include "../include/types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void mel_spectrogram(const float *pcm, int num_samples,
+                     const float *mel_filters_transposed,
+                     __nv_bfloat16 *mel_out, int *out_frames);
+
+void fp4_dequant_to_bf16(__nv_bfloat16 *out,
+                         const uint8_t *packed_w,
+                         const uint8_t *block_scales,
+                         float global_scale,
+                         int rows, int cols);
+
+void swizzle_weight_scale(uint8_t *swizzled, const uint8_t *original,
+                         int N, int K_blocks);
+
+void rmsnorm(__nv_bfloat16 *out, const __nv_bfloat16 *x,
+             const __nv_bfloat16 *weight, float eps, int rows, int dim);
+
+void layernorm(__nv_bfloat16 *out, const __nv_bfloat16 *x,
+               const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
+               float eps, int rows, int dim);
+
+void gelu_inplace(__nv_bfloat16 *x, int n);
+void silu_inplace(__nv_bfloat16 *x, int n);
+
+void silu_elementwise_mul(__nv_bfloat16 *gate, const __nv_bfloat16 *up, int n);
+
+void rope_encoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
+                  int seq_len, int num_heads, int head_dim,
+                  float partial_factor);
+
+void rope_decoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
+                  int pos_offset, int seq_len,
+                  int q_heads, int kv_heads, int head_dim);
+
+void embedding_lookup(__nv_bfloat16 *out, const __nv_bfloat16 *table,
+                      const int *ids, int n, int dim);
+
+void residual_add(__nv_bfloat16 *out, const __nv_bfloat16 *a,
+                  const __nv_bfloat16 *b, int n);
+
+void concat_4frames(__nv_bfloat16 *out, const __nv_bfloat16 *in,
+                    int seq_len, int dim);
+
+void bf16_linear(cublasHandle_t handle,
+                 __nv_bfloat16 *out,
+                 const __nv_bfloat16 *x, const __nv_bfloat16 *w,
+                 const __nv_bfloat16 *bias,
+                 int M, int N, int K);
+
+void fp4_linear(cublasHandle_t handle,
+                __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
+                const __nv_bfloat16 *x,
+                const uint8_t *w_packed, const uint8_t *w_scales,
+                float w_global_scale,
+                const __nv_bfloat16 *pre_quant_scale,
+                const __nv_bfloat16 *bias,
+                int M, int N, int K);
+
+void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
+                    const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
+                    int in_ch, int out_ch, int seq_len, int kernel_size,
+                    int stride, int padding);
+
+void transpose_2d(__nv_bfloat16 *out, const __nv_bfloat16 *in,
+                  int rows, int cols);
+
+void softmax_inplace(__nv_bfloat16 *data, int rows, int cols);
+
+void encoder_forward(cublasHandle_t handle, const WeightStore *ws,
+                     __nv_bfloat16 *hidden, int seq_len,
+                     const ModelConfig *cfg);
+
+void decoder_prefill(cublasHandle_t handle, const WeightStore *ws,
+                     __nv_bfloat16 *hidden, int seq_len,
+                     KVCache *kv, __nv_bfloat16 *dequant_buf,
+                     const ModelConfig *cfg);
+
+void decoder_decode_step(cublasHandle_t handle, const WeightStore *ws,
+                         __nv_bfloat16 *hidden,
+                         KVCache *kv, __nv_bfloat16 *dequant_buf,
+                         const ModelConfig *cfg);
+
+void lm_head_argmax(const __nv_bfloat16 *hidden,
+                    const __nv_bfloat16 *lm_weight,
+                    int dim, int vocab_size, int *out_token);
+
+void kv_cache_alloc(KVCache *kv, const ModelConfig *cfg, int max_seq);
+void kv_cache_free(KVCache *kv);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
