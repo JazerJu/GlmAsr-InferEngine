@@ -34,6 +34,25 @@ static __nv_bfloat16 *d_dec_gate_buf  = NULL; /* [max_seq, ffn_dim]           */
 static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [max_seq, ffn_dim]           */
 static bool dec_buffers_allocated = false;
 
+static bool prefer_nvfp4_cutlass()
+{
+    static int state = -1;
+    if (state == -1) {
+        const char *env = getenv("GLMASR_USE_CUTLASS_NVFP4");
+        state = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return state == 1;
+}
+
+static void warn_nvfp4_cutlass_fallback()
+{
+    static int warned = 0;
+    if (!warned) {
+        fprintf(stderr, "GLMASR_USE_CUTLASS_NVFP4 requested but native path is not ready, falling back to bf16 dequant path\n");
+        warned = 1;
+    }
+}
+
 static void allocate_decoder_buffers(int max_seq, int hidden_dim, int ffn_dim,
                                      int q_heads, int kv_heads, int head_dim)
 {
@@ -255,9 +274,23 @@ static void fp4_proj(
                               cudaMemcpyDeviceToHost));
     }
 
+    if (prefer_nvfp4_cutlass()) {
+        int status = nvfp4_linear(handle, out, dequant_buf, x,
+                                  (uint8_t *)tw->data,
+                                  tws ? (uint8_t *)tws->data : NULL,
+                                  global_scale,
+                                  tpre ? (__nv_bfloat16 *)tpre->data : NULL,
+                                  NULL,
+                                  M, N, K);
+        if (status == 0) {
+            return;
+        }
+        warn_nvfp4_cutlass_fallback();
+    }
+
     fp4_linear(handle, out, dequant_buf, x,
                (uint8_t *)tw->data,
-               tws  ? (uint8_t *)tws->data  : NULL,
+               tws ? (uint8_t *)tws->data : NULL,
                global_scale,
                tpre ? (__nv_bfloat16 *)tpre->data : NULL,
                NULL,

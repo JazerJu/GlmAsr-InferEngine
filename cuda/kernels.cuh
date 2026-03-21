@@ -67,6 +67,17 @@ void fp4_linear(cublasHandle_t handle,
                 const __nv_bfloat16 *bias,
                 int M, int N, int K);
 
+int nvfp4_cutlass_available(void);
+
+int nvfp4_linear(cublasHandle_t handle,
+                 __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
+                 const __nv_bfloat16 *x,
+                 const uint8_t *w_packed, const uint8_t *w_scales,
+                 float w_global_scale,
+                 const __nv_bfloat16 *pre_quant_scale,
+                 const __nv_bfloat16 *bias,
+                 int M, int N, int K);
+
 void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
                     const __nv_bfloat16 *weight, const __nv_bfloat16 *bias,
                     int in_ch, int out_ch, int seq_len, int kernel_size,

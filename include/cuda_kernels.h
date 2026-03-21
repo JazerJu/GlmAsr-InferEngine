@@ -69,6 +69,17 @@ extern void fp4_linear(void *handle,
                        const uint16_t *bias,
                        int M, int N, int K);
 
+extern int nvfp4_cutlass_available(void);
+
+extern int nvfp4_linear(void *handle,
+                        uint16_t *out, uint16_t *dequant_buf,
+                        const uint16_t *x,
+                        const uint8_t *w_packed, const uint8_t *w_scales,
+                        float w_global_scale,
+                        const uint16_t *pre_quant_scale,
+                        const uint16_t *bias,
+                        int M, int N, int K);
+
 extern void encoder_forward(void *handle, const void *ws,
                             uint16_t *hidden, int seq_len,
                             const void *cfg);
