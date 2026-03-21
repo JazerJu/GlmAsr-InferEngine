@@ -1,0 +1,8 @@
+build/
+glm_asr_infer
+audio_ref.bin
+.omc/
+*.o
+*.cu.o
+*.bin
+!README.md
