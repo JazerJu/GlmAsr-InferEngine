@@ -248,8 +248,15 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
         fprintf(stderr, "\n");
     }
 
-    /* Use the actual computed concat count — matches the projected audio embeddings */
-    int actual_audio_tokens = n_concat;
+    int actual_mel_frames = num_samples / 160;
+    if (actual_mel_frames > 3000) {
+        actual_mel_frames = 3000;
+    }
+    int actual_enc_frames = (actual_mel_frames + 1) / 2;
+    int actual_audio_tokens = actual_enc_frames / 4;
+    if (actual_audio_tokens > n_concat) {
+        actual_audio_tokens = n_concat;
+    }
 
     /* GLM-ASR chat template (from processor.apply_transcription_request):
      *   <|user|> \n <|begin_of_audio|> [N×<|pad|>] <|end_of_audio|>
@@ -264,12 +271,10 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
     };
     int prompt_len = (int)(sizeof(prompt_tokens) / sizeof(prompt_tokens[0]));
 
-    int total_seq = 20 + actual_audio_tokens;
+    int total_seq = 19 + actual_audio_tokens;
 
     int *h_input_ids = malloc(total_seq * sizeof(int));
     int pos = 0;
-    h_input_ids[pos++] = 59248;  
-    h_input_ids[pos++] = 59250;  
     h_input_ids[pos++] = 59253;  
     h_input_ids[pos++] = 10;     
     h_input_ids[pos++] = 59261;  
@@ -281,6 +286,7 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
     for (int i = 0; i < prompt_len; i++)
         h_input_ids[pos++] = prompt_tokens[i];
     h_input_ids[pos++] = 59254;  
+    h_input_ids[pos++] = 10;
     /* pos == total_seq */
 
     int *d_input_ids = NULL;
@@ -318,10 +324,8 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
         }
     }
 
-    /* Inject audio embeddings at audio placeholder positions (start at index 5:
-     * gmask=0, sop=1, user=2, nl=3, begin_audio=4, audio[0..N-1]=5..4+N) */
     for (int i = 0; i < actual_audio_tokens; i++) {
-        cudaMemcpy(decoder_input + (5 + i) * cfg->dec_hidden,
+        cudaMemcpy(decoder_input + (3 + i) * cfg->dec_hidden,
                    audio_embeds + i * cfg->dec_hidden,
                    cfg->dec_hidden * sizeof(bf16_t),
                    cudaMemcpyDeviceToDevice);

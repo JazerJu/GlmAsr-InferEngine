@@ -151,9 +151,7 @@ void mel_spectrogram(const float *pcm, int num_samples,
                      const float *mel_filters_transposed,
                      __nv_bfloat16 *mel_out, int *out_frames) {
     // Calculate number of frames from num_samples
-    int n_frames = (num_samples - N_FFT / 2) / HOP;
-    if (n_frames < 0) n_frames = 0;
-    if (n_frames > N_FRAMES) n_frames = N_FRAMES;
+    int n_frames = N_FRAMES;
     
     *out_frames = n_frames;
     
