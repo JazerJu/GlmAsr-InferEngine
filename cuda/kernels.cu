@@ -58,50 +58,6 @@ __device__ __forceinline__ float fp8_to_float_e4m3(uint8_t x) {
     return sign ? -v : v;
 }
 
-/* swizzle_blockscale: apply the same permutation as vLLM's swizzle_blockscale
- * Scale layout [N, K_blocks] -> [N/128, K_blocks/4, 128, 4, 4] (padded & permuted)
- * Kernel: each thread reads from original position, writes to swizzled position. */
-__global__ void swizzle_scale_kernel(
-    uint8_t *swizzled,
-    const uint8_t *original,
-    int N, int K_blocks,
-    int N_padded, int K_padded,
-    int N_blocks, int K_blks_padded
-) {
-    int out_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total_out = N_padded * K_padded;
-    if (out_idx >= total_out) return;
-
-    int srb = out_idx / (K_padded * 128);
-    int rem = out_idx % (K_padded * 128);
-    int sir = rem / K_padded;
-    int sic = rem % K_padded;
-    int scb = sic / 4;
-    sic = sic % 4;
-
-    int orig_row = srb * 4 + sir;
-    int orig_col = scb * 4 + sic;
-    if (orig_row >= N || orig_col >= K_blocks) {
-        return;
-    }
-    int orig_idx = orig_row * K_blocks + orig_col;
-    swizzled[out_idx] = original[orig_idx];
-}
-
-void swizzle_weight_scale(uint8_t *swizzled, const uint8_t *original,
-                         int N, int K_blocks) {
-    int N_padded = ((N + 127) / 128) * 128;
-    int K_padded = ((K_blocks + 3) / 4) * 4;
-    int N_blocks = N_padded / 128;
-    int K_blks_padded = K_padded / 4;
-    int total = N_padded * K_padded;
-    int blockSize = 256;
-    int gridSize = (total + blockSize - 1) / blockSize;
-    swizzle_scale_kernel<<<gridSize, blockSize>>>(
-        swizzled, original, N, K_blocks, N_padded, K_padded, N_blocks, K_blks_padded);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 /* ============================================================================
  * FP4 Dequantization: uint8 (2 FP4 values) → bf16
  * block_scales: FP8 E4M3, one per 16 elements along K dimension

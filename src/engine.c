@@ -304,26 +304,6 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
                      d_input_ids, total_seq, cfg->dec_hidden);
     cudaFree(d_input_ids);
 
-    /* Optionally override audio embeddings with pre-computed reference */
-    const char *ref_path = getenv("AUDIO_EMBEDS_REF");
-    if (ref_path) {
-        FILE *fp = fopen(ref_path, "rb");
-        if (fp) {
-            bf16_t *h_ref = malloc(actual_audio_tokens * cfg->dec_hidden * sizeof(bf16_t));
-            size_t nr = fread(h_ref, sizeof(bf16_t), (size_t)actual_audio_tokens * cfg->dec_hidden, fp);
-            fclose(fp);
-            fprintf(stderr, "Loaded %zu ref embeds from %s\n", nr, ref_path);
-            cudaFree(audio_embeds);
-            bf16_t *d_ref = NULL;
-            cudaMalloc((void**)&d_ref, actual_audio_tokens * cfg->dec_hidden * sizeof(bf16_t));
-            cudaMemcpy(d_ref, h_ref, actual_audio_tokens * cfg->dec_hidden * sizeof(bf16_t), cudaMemcpyHostToDevice);
-            free(h_ref);
-            audio_embeds = d_ref;
-        } else {
-            fprintf(stderr, "WARNING: could not open %s, using computed embeds\n", ref_path);
-        }
-    }
-
     for (int i = 0; i < actual_audio_tokens; i++) {
         cudaMemcpy(decoder_input + (3 + i) * cfg->dec_hidden,
                    audio_embeds + i * cfg->dec_hidden,

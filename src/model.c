@@ -157,41 +157,6 @@ void model_config_from_json(const char *path, ModelConfig *cfg) {
            cfg->vocab_size, cfg->audio_token_id, cfg->pad_token_id);
 }
 
-/* Swizzle all FP8 (DTYPE_FP8) weight_scale tensors in the weight store.
- * This applies the same swizzle_blockscale permutation as vLLM's CUTLASS kernel. */
-static void swizzle_fp8_weights(WeightStore *ws) {
-    for (int i = 0; i < ws->count; i++) {
-        Tensor *t = &ws->tensors[i];
-        if (t->dtype != DTYPE_FP8) continue;
-        if (t->ndim != 2) continue;
-
-        int N = (int)t->shape[0];
-        int K_blocks = (int)t->shape[1];
-
-        int N_padded = ((N + 127) / 128) * 128;
-        int K_padded = ((K_blocks + 3) / 4) * 4;
-        int64_t new_shape[2] = {N_padded, K_padded};
-        size_t new_nbytes = (size_t)N_padded * K_padded;
-
-        uint8_t *swizzled = NULL;
-        cudaError_t err = cudaMalloc((void **)&swizzled, new_nbytes);
-        if (err != cudaSuccess) {
-            fprintf(stderr, "cudaMalloc failed for swizzled scale: %s\n",
-                    cudaGetErrorString(err));
-            continue;
-        }
-
-        swizzle_weight_scale(swizzled, (uint8_t *)t->data, N, K_blocks);
-
-        cudaFree(t->data);
-        t->data = swizzled;
-        t->shape[0] = new_shape[0];
-        t->shape[1] = new_shape[1];
-        t->ndim = 2;
-        t->nbytes = new_nbytes;
-    }
-}
-
 int model_load(Model *m, const char *model_dir) {
     char path[512];
 
@@ -205,9 +170,6 @@ int model_load(Model *m, const char *model_dir) {
         fprintf(stderr, "ERROR: Failed to load safetensors\n");
         return -1;
     }
-
-    /* Swizzle FP8 weight scales to match CUTLASS kernel layout */
-    /* DISABLED - causes wrong output: swizzle_fp8_weights(&m->ws); */
 
     /* Create cuBLAS handle */
     cublasHandle_t handle;

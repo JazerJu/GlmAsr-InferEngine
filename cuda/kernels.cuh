@@ -69,7 +69,7 @@ void fp4_linear(cublasHandle_t handle,
 
 int nvfp4_cutlass_available(void);
 
-int nvfp4_linear(cublasHandle_t handle,
+int nvfp4_linear(void *handle,
                  __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
                  const __nv_bfloat16 *x,
                  const uint8_t *w_packed, const uint8_t *w_scales,

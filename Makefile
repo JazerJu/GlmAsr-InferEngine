@@ -3,7 +3,7 @@ CUDA_INC = /usr/local/cuda-12.8/include
 CC       = gcc
 CFLAGS   = -O2 -Wall -Iinclude -I$(CUDA_INC)
 NVFLAGS  = -O2 -arch=sm_120 -Iinclude --compiler-options "-Wall -Wno-unused-function"
-LDFLAGS  = -L/usr/local/cuda-12.8/lib64 -lcublas -lcufft -lcudart -lm
+LDFLAGS  = -L/usr/local/cuda-12.8/lib64 -lcublas -lcublasLt -lcufft -lcudart -lm
 
 BUILD    = build
 TARGET   = glm_asr_infer

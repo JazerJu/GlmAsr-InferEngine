@@ -57,9 +57,6 @@ extern void bf16_linear(void *handle,
                         const uint16_t *bias,
                         int M, int N, int K);
 
-extern void swizzle_weight_scale(uint8_t *swizzled, const uint8_t *original,
-                                 int N, int K_blocks);
-
 extern void fp4_linear(void *handle,
                        uint16_t *out, uint16_t *dequant_buf,
                        const uint16_t *x,
