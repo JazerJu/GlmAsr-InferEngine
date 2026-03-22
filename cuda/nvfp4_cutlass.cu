@@ -36,6 +36,7 @@ static __global__ void quantize_bf16_to_fp4_kernel(
     uint8_t *packed_out,
     uint8_t *scale_out,
     const __nv_bfloat16 *x,
+    const __nv_bfloat16 *pre_quant_scale,
     float input_scale_inv,
     int rows,
     int cols,
@@ -50,7 +51,8 @@ static __global__ void quantize_bf16_to_fp4_kernel(
 
     float v = 0.0f;
     if (row < rows && col < cols) {
-        v = __bfloat162float(x[row * cols + col]);
+        float pre_scale = pre_quant_scale ? __bfloat162float(pre_quant_scale[col]) : 1.0f;
+        v = __bfloat162float(x[row * cols + col]) * pre_scale;
     }
     sh_vals[lane] = fabsf(v);
     __syncthreads();
@@ -72,8 +74,10 @@ static __global__ void quantize_bf16_to_fp4_kernel(
     __syncthreads();
 
     if (lane < 8) {
-        __nv_fp4_e2m1 q0((row < rows) ? (__bfloat162float(x[row * cols + block_col * 16 + lane * 2]) * output_scale) : 0.0f);
-        __nv_fp4_e2m1 q1((row < rows) ? (__bfloat162float(x[row * cols + block_col * 16 + lane * 2 + 1]) * output_scale) : 0.0f);
+        float pre0 = pre_quant_scale ? __bfloat162float(pre_quant_scale[block_col * 16 + lane * 2]) : 1.0f;
+        float pre1 = pre_quant_scale ? __bfloat162float(pre_quant_scale[block_col * 16 + lane * 2 + 1]) : 1.0f;
+        __nv_fp4_e2m1 q0((row < rows) ? (__bfloat162float(x[row * cols + block_col * 16 + lane * 2]) * pre0 * output_scale) : 0.0f);
+        __nv_fp4_e2m1 q1((row < rows) ? (__bfloat162float(x[row * cols + block_col * 16 + lane * 2 + 1]) * pre1 * output_scale) : 0.0f);
         packed_out[row * (cols / 2) + block_col * 8 + lane] = (q0.__x & 0x0F) | (uint8_t)((q1.__x & 0x0F) << 4);
     }
 
@@ -122,7 +126,7 @@ extern "C" int nvfp4_linear(void *unused_handle,
                              int M, int N, int K)
 {
     if (M <= 0 || N <= 0 || K <= 0) return -1;
-    if (pre_quant_scale != NULL || w_scales == NULL) return -1;
+    if (w_scales == NULL) return -1;
     if ((K % 16) != 0) return -1;
     if (input_scale <= 0.0f) return -1;
 
@@ -165,7 +169,7 @@ extern "C" int nvfp4_linear(void *unused_handle,
     err = cudaMemset(w_scales_t, 0, (size_t)w_scale_rows_padded * w_scale_cols_padded);
     if (err != cudaSuccess) goto cleanup;
 
-    quantize_bf16_to_fp4_kernel<<<dim3(K / 16, padded_M), 16>>>(x_packed, x_scales, x, 1.0f / input_scale, M, K, padded_M);
+    quantize_bf16_to_fp4_kernel<<<dim3(K / 16, padded_M), 16>>>(x_packed, x_scales, x, pre_quant_scale, 1.0f / input_scale, M, K, padded_M);
     err = cudaGetLastError();
     if (err != cudaSuccess) goto cleanup;
 

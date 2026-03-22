@@ -451,7 +451,7 @@ void decoder_prefill(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         /* 3. Apply RoPE to Q in [seq, q_heads, head_dim] */
         rope_decoder(d_dec_hidden_buf, NULL, 0, seq_len, num_heads, 0, head_dim);
@@ -469,7 +469,7 @@ void decoder_prefill(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* 6. Apply RoPE to K in [seq, kv_heads, head_dim] */
         rope_decoder(NULL, d_dec_k_buf, 0, seq_len, 0, num_kv_heads, head_dim);
@@ -481,7 +481,7 @@ void decoder_prefill(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* 8. Store K, V in cache (layout: [seq, kv_hidden]) */
         LayerKV *lkv = &kv->layers[layer];
@@ -508,7 +508,7 @@ void decoder_prefill(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         /* 11. Residual add */
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -606,7 +606,7 @@ void decoder_decode_step(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
         rope_decoder(d_dec_hidden_buf, NULL, cached_len, seq_len, num_heads, 0, head_dim);
         int total_q = seq_len * num_heads * head_dim;
         transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
@@ -620,7 +620,7 @@ void decoder_decode_step(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
         rope_decoder(NULL, d_dec_k_buf, cached_len, seq_len, 0, num_kv_heads, head_dim);
 
         /* V proj → d_dec_v_buf */
@@ -630,7 +630,7 @@ void decoder_decode_step(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* Append K, V to cache at position cached_len */
         LayerKV *lkv = &kv->layers[layer];
@@ -660,7 +660,7 @@ void decoder_decode_step(
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
-                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
 
