@@ -44,6 +44,87 @@ static bool prefer_nvfp4_cutlass()
     return state == 1;
 }
 
+static int should_compare_nvfp4_once()
+{
+    static int state = -1;
+    if (state == -1) {
+        const char *env = getenv("GLMASR_NVFP4_COMPARE_ONCE");
+        state = (env && env[0] == '1') ? 1 : 0;
+    }
+    return state;
+}
+
+static void compare_nvfp4_once(cublasHandle_t handle,
+                               __nv_bfloat16 *out,
+                               __nv_bfloat16 *dequant_buf,
+                               const __nv_bfloat16 *x,
+                               const uint8_t *w,
+                               const uint8_t *ws,
+                               float input_scale,
+                               float global_scale,
+                               const __nv_bfloat16 *pre_quant_scale,
+                               int M, int N, int K,
+                               const char *tag)
+{
+    static int done = 0;
+    if (done || !should_compare_nvfp4_once()) return;
+    done = 1;
+
+    __nv_bfloat16 *native_out = NULL;
+    __nv_bfloat16 *fallback_out = NULL;
+    __nv_bfloat16 *host_native = NULL;
+    __nv_bfloat16 *host_fallback = NULL;
+    size_t count = (size_t)M * N;
+    size_t bytes = count * sizeof(__nv_bfloat16);
+    double max_abs = 0.0;
+    double mean_abs = 0.0;
+    size_t max_idx = 0;
+
+    if (cudaMalloc(&native_out, bytes) != cudaSuccess) goto cleanup;
+    if (cudaMalloc(&fallback_out, bytes) != cudaSuccess) goto cleanup;
+
+    if (nvfp4_linear(handle, native_out, dequant_buf, x, w, ws, input_scale, global_scale,
+                     pre_quant_scale, NULL, M, N, K) != 0) {
+        fprintf(stderr, "NVFP4_COMPARE %s native_status=fail\n", tag);
+        goto cleanup;
+    }
+
+    fp4_linear(handle, fallback_out, dequant_buf, x, w, ws, global_scale,
+               pre_quant_scale, NULL, M, N, K);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    host_native = (__nv_bfloat16 *)malloc(bytes);
+    host_fallback = (__nv_bfloat16 *)malloc(bytes);
+    if (!host_native || !host_fallback) goto cleanup;
+
+    CUDA_CHECK(cudaMemcpy(host_native, native_out, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host_fallback, fallback_out, bytes, cudaMemcpyDeviceToHost));
+
+    for (size_t i = 0; i < count; i++) {
+        double a = (double)__bfloat162float(host_native[i]);
+        double b = (double)__bfloat162float(host_fallback[i]);
+        double d = fabs(a - b);
+        mean_abs += d;
+        if (d > max_abs) {
+            max_abs = d;
+            max_idx = i;
+        }
+    }
+    mean_abs /= (double)count;
+    fprintf(stderr,
+            "NVFP4_COMPARE %s M=%d N=%d K=%d max_abs=%.6f mean_abs=%.6f idx=%zu native=%.6f fallback=%.6f\n",
+            tag, M, N, K, max_abs, mean_abs, max_idx,
+            (double)__bfloat162float(host_native[max_idx]),
+            (double)__bfloat162float(host_fallback[max_idx]));
+    CUDA_CHECK(cudaMemcpy(out, native_out, bytes, cudaMemcpyDeviceToDevice));
+
+cleanup:
+    if (host_native) free(host_native);
+    if (host_fallback) free(host_fallback);
+    if (native_out) cudaFree(native_out);
+    if (fallback_out) cudaFree(fallback_out);
+}
+
 static void warn_nvfp4_cutlass_fallback()
 {
     static int warned = 0;
@@ -259,25 +340,43 @@ static void fp4_proj(
     const __nv_bfloat16 *x,
     const WeightStore *ws,
     const char *w_name, const char *ws_name, const char *ws2_name,
-    const char *pre_name,
-    int M, int N, int K)
+    const char *in_name, const char *pre_name,
+    int M, int N, int K,
+    bool use_native_nvfp4)
 {
     const Tensor *tw   = wget(ws, w_name);
     const Tensor *tws  = wget_opt(ws, ws_name);
     const Tensor *tws2 = wget_opt(ws, ws2_name);
+    const Tensor *tin  = wget_opt(ws, in_name);
     const Tensor *tpre = wget_opt(ws, pre_name);
 
+    float input_scale = 1.0f;
     float global_scale = 1.0f;
+    if (tin) {
+        CUDA_CHECK(cudaMemcpy(&input_scale, tin->data, sizeof(float),
+                              cudaMemcpyDeviceToHost));
+    }
     if (tws2) {
         /* weight_scale_2 is a single float on device — copy to host */
         CUDA_CHECK(cudaMemcpy(&global_scale, tws2->data, sizeof(float),
                               cudaMemcpyDeviceToHost));
     }
 
-    if (prefer_nvfp4_cutlass()) {
+    if (use_native_nvfp4 && prefer_nvfp4_cutlass()) {
+        compare_nvfp4_once(handle, out, dequant_buf, x,
+                           (uint8_t *)tw->data,
+                           tws ? (uint8_t *)tws->data : NULL,
+                           input_scale,
+                           global_scale,
+                           tpre ? (__nv_bfloat16 *)tpre->data : NULL,
+                           M, N, K, w_name);
+        if (should_compare_nvfp4_once()) {
+            return;
+        }
         int status = nvfp4_linear(handle, out, dequant_buf, x,
                                   (uint8_t *)tw->data,
                                   tws ? (uint8_t *)tws->data : NULL,
+                                  input_scale,
                                   global_scale,
                                   tpre ? (__nv_bfloat16 *)tpre->data : NULL,
                                   NULL,
@@ -326,7 +425,7 @@ void decoder_prefill(
     fflush(stderr);
 
     __nv_bfloat16 *layer_out = hidden;
-    char w[256], ws_n[256], ws2[256], pre[256];
+    char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     for (int layer = 0; layer < num_layers; layer++) {
         fprintf(stderr, "  dec layer %d/%d\n", layer, num_layers);
@@ -349,9 +448,10 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
 
         /* 3. Apply RoPE to Q in [seq, q_heads, head_dim] */
         rope_decoder(d_dec_hidden_buf, NULL, 0, seq_len, num_heads, 0, head_dim);
@@ -366,9 +466,10 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.k_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, kv_hidden, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
 
         /* 6. Apply RoPE to K in [seq, kv_heads, head_dim] */
         rope_decoder(NULL, d_dec_k_buf, 0, seq_len, 0, num_kv_heads, head_dim);
@@ -377,9 +478,10 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.v_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, kv_hidden, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
 
         /* 8. Store K, V in cache (layout: [seq, kv_hidden]) */
         LayerKV *lkv = &kv->layers[layer];
@@ -403,9 +505,10 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
 
         /* 11. Residual add */
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -424,17 +527,19 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, ffn_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         /* 14. Up projection */
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, ffn_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         /* 15. SiLU(gate) * up */
         silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, seq_len * ffn_dim);
@@ -443,9 +548,10 @@ void decoder_prefill(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, ffn_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
 
         /* 17. Residual add */
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -479,7 +585,7 @@ void decoder_decode_step(
     int cached_len   = kv->seq_len;   /* tokens already in cache */
 
     __nv_bfloat16 *layer_out = hidden;
-    char w[256], ws_n[256], ws2[256], pre[256];
+    char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     for (int layer = 0; layer < num_layers; layer++) {
         int n = seq_len * hidden_dim;
@@ -497,9 +603,10 @@ void decoder_decode_step(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
         rope_decoder(d_dec_hidden_buf, NULL, cached_len, seq_len, num_heads, 0, head_dim);
         int total_q = seq_len * num_heads * head_dim;
         transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
@@ -510,18 +617,20 @@ void decoder_decode_step(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.k_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, kv_hidden, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
         rope_decoder(NULL, d_dec_k_buf, cached_len, seq_len, 0, num_kv_heads, head_dim);
 
         /* V proj → d_dec_v_buf */
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.v_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, kv_hidden, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, false);
 
         /* Append K, V to cache at position cached_len */
         LayerKV *lkv = &kv->layers[layer];
@@ -548,9 +657,10 @@ void decoder_decode_step(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, false);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
 
@@ -566,25 +676,28 @@ void decoder_decode_step(
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, ffn_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
-                 w, ws_n, ws2, pre, seq_len, ffn_dim, hidden_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, seq_len * ffn_dim);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
-                 w, ws_n, ws2, pre, seq_len, hidden_dim, ffn_dim);
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
     }
