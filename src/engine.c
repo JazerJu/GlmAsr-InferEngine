@@ -12,8 +12,8 @@
 #include "types.h"
 #include "cuda_kernels.h"
 
-#define ENGINE_MAX_SCHED_SEQS 32
-#define ENGINE_MAX_BATCHED_TOKENS 4096
+#define ENGINE_MAX_SCHED_SEQS 64
+#define ENGINE_MAX_BATCHED_TOKENS 8192
 
 extern void decoder_decode_step_batched(
     cublasHandle_t handle,
@@ -221,11 +221,7 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     conv1d_forward((void*)d_conv1_out, (void*)d_mel,
                    conv1_w->data, conv1_b->data,
                    cfg->num_mel_bins, cfg->enc_hidden, n_frames, 3, 1, 1);
-    err = cudaDeviceSynchronize();
-    CHECK(err == cudaSuccess, "conv1 sync failed: %s", cudaGetErrorString(err));
     gelu_inplace((void*)d_conv1_out, cfg->enc_hidden * conv1_out_len);
-    err = cudaDeviceSynchronize();
-    CHECK(err == cudaSuccess, "conv1 gelu sync failed: %s", cudaGetErrorString(err));
     cudaFree(d_mel);
     d_mel = NULL;
 

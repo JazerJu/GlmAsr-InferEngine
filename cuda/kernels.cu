@@ -780,18 +780,12 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
         int n = in_ch * out_len;
         strided_copy_kernel<<<(n+255)/256, 256>>>(
             shifted, input, in_ch, out_len, seq_len, stride, src_offset);
-        cudaDeviceSynchronize();
-        cudaError_t err = cudaGetLastError();
-        CHECK(err == cudaSuccess, "conv1d strided_copy failed: %s", cudaGetErrorString(err));
 
         {
             int wn = out_ch * in_ch;
             extract_conv_weight_slice<<<(wn+255)/256, 256>>>(
                 w_slice, weight, out_ch, in_ch, kernel_size, k);
         }
-        cudaDeviceSynchronize();
-        err = cudaGetLastError();
-        CHECK(err == cudaSuccess, "conv1d extract_weight failed: %s", cudaGetErrorString(err));
 
         beta = (k == 0) ? 0.0f : 1.0f;
 
@@ -804,8 +798,12 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
                      out, CUDA_R_16BF, out_len,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         CHECK(st == CUBLAS_STATUS_SUCCESS, "conv1d GEMM failed at k=%d status=%d", k, st);
-        cudaDeviceSynchronize();
     }
+
+    /* Ensure all kernels complete before freeing memory */
+    cudaError_t err = cudaDeviceSynchronize();
+    CHECK(err == cudaSuccess, "conv1d final sync failed: %s", cudaGetErrorString(err));
+
     cudaFree(w_slice);
 
     if (bias) {

@@ -92,7 +92,6 @@ static void compare_nvfp4_once(cublasHandle_t handle,
 
     fp4_linear(handle, fallback_out, dequant_buf, x, w, ws, global_scale,
                pre_quant_scale, NULL, M, N, K);
-    CUDA_CHECK(cudaDeviceSynchronize());
 
     host_native = (__nv_bfloat16 *)malloc(bytes);
     host_fallback = (__nv_bfloat16 *)malloc(bytes);
@@ -558,15 +557,11 @@ void decoder_prefill(
 
         /* 17. Residual add */
         residual_add(layer_out, layer_out, d_dec_residual, n);
-
-        CUDA_CHECK(cudaDeviceSynchronize());
     }
 
     /* Final RMSNorm */
     const Tensor *t_norm = wget(ws, "language_model.model.norm.weight");
     rmsnorm(hidden, hidden, (__nv_bfloat16 *)t_norm->data, 1e-5f, seq_len, hidden_dim);
-
-    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void decoder_prefill_paged(
@@ -888,7 +883,6 @@ void decoder_decode_step_paged(
     cached_len += 1;
     CUDA_CHECK(cudaMemcpy(d_seq_lens + seq_idx, &cached_len, sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaFree(d_slot_mapping));
-    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void decoder_decode_step_batched(
@@ -1135,8 +1129,6 @@ void decoder_decode_step_batched(
     CUDA_CHECK(cudaFree(d_batched_block_tables));
     free(h_slot_mapping);
     free(h_total_seq_lens);
-
-    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 }

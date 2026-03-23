@@ -232,6 +232,4 @@ void encoder_forward(
               (__nv_bfloat16 *)norm_w->data,
               norm_b ? (__nv_bfloat16 *)norm_b->data : NULL,
               1e-5, seq_len, hidden_dim);
-
-    cudaStreamSynchronize(0);
 }
