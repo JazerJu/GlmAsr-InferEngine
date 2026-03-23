@@ -763,34 +763,26 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
                     int stride, int padding) {
     int out_len = (seq_len + 2 * padding - kernel_size) / stride + 1;
 
-    fprintf(stderr, "conv1d: in_ch=%d out_ch=%d seq=%d kernel=%d stride=%d pad=%d out_len=%d\n",
-            in_ch, out_ch, seq_len, kernel_size, stride, padding, out_len);
-
     cublasHandle_t handle;
     cublasCreate(&handle);
-    fprintf(stderr, "  cublas created\n");
 
     __nv_bfloat16 *shifted = NULL;
     cudaMalloc(&shifted, in_ch * out_len * sizeof(__nv_bfloat16));
-    fprintf(stderr, "  shifted alloc: %zu bytes\n", in_ch * out_len * sizeof(__nv_bfloat16));
 
     cudaMemset(out, 0, out_ch * out_len * sizeof(__nv_bfloat16));
-    fprintf(stderr, "  out memset done\n");
 
     __nv_bfloat16 *w_slice = NULL;
     cudaMalloc(&w_slice, out_ch * in_ch * sizeof(__nv_bfloat16));
-    fprintf(stderr, "  w_slice alloc: %zu bytes\n", out_ch * in_ch * sizeof(__nv_bfloat16));
 
     float alpha = 1.0f, beta;
     for (int k = 0; k < kernel_size; k++) {
-        fprintf(stderr, "  kernel k=%d\n", k);
         int src_offset = k - padding;
         int n = in_ch * out_len;
         strided_copy_kernel<<<(n+255)/256, 256>>>(
             shifted, input, in_ch, out_len, seq_len, stride, src_offset);
         cudaDeviceSynchronize();
         cudaError_t err = cudaGetLastError();
-        fprintf(stderr, "  strided_copy err: %s\n", cudaGetErrorString(err));
+        CHECK(err == cudaSuccess, "conv1d strided_copy failed: %s", cudaGetErrorString(err));
 
         {
             int wn = out_ch * in_ch;
@@ -799,7 +791,7 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
         }
         cudaDeviceSynchronize();
         err = cudaGetLastError();
-        fprintf(stderr, "  extract_weight err: %s\n", cudaGetErrorString(err));
+        CHECK(err == cudaSuccess, "conv1d extract_weight failed: %s", cudaGetErrorString(err));
 
         beta = (k == 0) ? 0.0f : 1.0f;
 
@@ -811,12 +803,10 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
                      &beta,
                      out, CUDA_R_16BF, out_len,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        fprintf(stderr, "  GEMM k=%d status=%d\n", k, st);
+        CHECK(st == CUBLAS_STATUS_SUCCESS, "conv1d GEMM failed at k=%d status=%d", k, st);
         cudaDeviceSynchronize();
     }
     cudaFree(w_slice);
-    fprintf(stderr, "  w_slice freed\n");
-    fflush(stderr);
 
     if (bias) {
         int total = out_ch * out_len;
@@ -824,11 +814,7 @@ void conv1d_forward(__nv_bfloat16 *out, const __nv_bfloat16 *input,
     }
 
     cudaFree(shifted);
-    fprintf(stderr, "  shifted freed\n");
-    fflush(stderr);
     cublasDestroy(handle);
-    fprintf(stderr, "  cublas destroyed\n");
-    fflush(stderr);
 }
 
 __global__ void transpose_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *in,

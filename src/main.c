@@ -1,110 +1,328 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <cuda_runtime.h>
+#include <stdint.h>
+
+#include "/usr/local/cuda-12.8/include/cuda_runtime.h"
+
 #include "engine.h"
 #include "types.h"
 
+#define MAIN_MAX_RESULTS 32
+
+typedef struct {
+    const char *path;
+    int         seq_id;
+} AudioRequest;
+
 static void usage(const char *prog) {
-    fprintf(stderr, "Usage: %s --model DIR --audio FILE --mel-filters FILE\n", prog);
+    fprintf(stderr, "Usage: %s --model DIR --audio FILE [--audio FILE ...] --mel-filters FILE\n", prog);
     exit(1);
+}
+
+static int has_suffix(const char *path, const char *suffix) {
+    size_t n = strlen(path);
+    size_t m = strlen(suffix);
+    return n >= m && strcmp(path + n - m, suffix) == 0;
+}
+
+static int load_pcm_f32(const char *audio_path, float **pcm_out, int *num_samples_out) {
+    FILE *f = fopen(audio_path, "rb");
+    long audio_len;
+    int num_samples;
+    float *pcm;
+
+    if (!f) {
+        fprintf(stderr, "ERROR: Cannot open audio file: %s\n", audio_path);
+        return -1;
+    }
+
+    fseek(f, 0, SEEK_END);
+    audio_len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    num_samples = (int)(audio_len / (long)sizeof(float));
+    pcm = malloc((size_t)num_samples * sizeof(float));
+    if (!pcm) {
+        fprintf(stderr, "ERROR: Failed to allocate PCM buffer\n");
+        fclose(f);
+        return -1;
+    }
+
+    if (fread(pcm, sizeof(float), (size_t)num_samples, f) != (size_t)num_samples) {
+        fprintf(stderr, "ERROR: Failed to read PCM data\n");
+        free(pcm);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    *pcm_out = pcm;
+    *num_samples_out = num_samples;
+    return 0;
+}
+
+static int decode_audio_with_ffmpeg(const char *audio_path, float **pcm_out, int *num_samples_out) {
+    char cmd[2048];
+    FILE *pipe;
+    float *pcm = NULL;
+    size_t cap = 0;
+    size_t len = 0;
+
+    snprintf(cmd, sizeof(cmd),
+             "ffmpeg -v error -i \"%s\" -f f32le -ac 1 -ar 16000 -",
+             audio_path);
+    pipe = popen(cmd, "r");
+    if (!pipe) {
+        fprintf(stderr, "ERROR: Failed to start ffmpeg for audio decode\n");
+        return -1;
+    }
+
+    for (;;) {
+        if (len == cap) {
+            size_t new_cap = cap ? cap * 2 : 65536;
+            float *new_pcm = realloc(pcm, new_cap * sizeof(float));
+            if (!new_pcm) {
+                fprintf(stderr, "ERROR: Failed to grow PCM buffer\n");
+                free(pcm);
+                pclose(pipe);
+                return -1;
+            }
+            pcm = new_pcm;
+            cap = new_cap;
+        }
+
+        {
+            size_t n = fread(pcm + len, sizeof(float), cap - len, pipe);
+            len += n;
+            if (n == 0) {
+                if (feof(pipe)) break;
+                if (ferror(pipe)) {
+                    fprintf(stderr, "ERROR: Failed while reading decoded audio\n");
+                    free(pcm);
+                    pclose(pipe);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    if (pclose(pipe) != 0) {
+        fprintf(stderr, "ERROR: ffmpeg decode failed for: %s\n", audio_path);
+        free(pcm);
+        return -1;
+    }
+
+    *pcm_out = pcm;
+    *num_samples_out = (int)len;
+    return 0;
+}
+
+static int load_audio_file(const char *audio_path, float **pcm_out, int *num_samples_out) {
+    return has_suffix(audio_path, ".mp3")
+               ? decode_audio_with_ffmpeg(audio_path, pcm_out, num_samples_out)
+               : load_pcm_f32(audio_path, pcm_out, num_samples_out);
+}
+
+static int load_mel_filters(Engine *eng, const char *mel_filters_path) {
+    FILE *mf = fopen(mel_filters_path, "rb");
+    long mf_len;
+    int mel_rows;
+    float *mel_host;
+
+    if (!mf) {
+        fprintf(stderr, "ERROR: Cannot open mel filters: %s\n", mel_filters_path);
+        return -1;
+    }
+
+    fseek(mf, 0, SEEK_END);
+    mf_len = ftell(mf);
+    fseek(mf, 0, SEEK_SET);
+
+    mel_rows = (int)(mf_len / (long)sizeof(float) / 128L);
+    mel_host = malloc((size_t)mf_len);
+    if (!mel_host) {
+        fclose(mf);
+        fprintf(stderr, "ERROR: Failed to allocate mel filter host buffer\n");
+        return -1;
+    }
+    if (fread(mel_host, 1, (size_t)mf_len, mf) != (size_t)mf_len) {
+        fclose(mf);
+        free(mel_host);
+        fprintf(stderr, "ERROR: Failed to read mel filters\n");
+        return -1;
+    }
+    fclose(mf);
+
+    cudaMalloc(&eng->mel_filters.data, (size_t)mf_len);
+    cudaMemcpy(eng->mel_filters.data, mel_host, (size_t)mf_len, cudaMemcpyHostToDevice);
+    free(mel_host);
+
+    eng->mel_filters.dtype = DTYPE_FP32;
+    eng->mel_filters.ndim = 2;
+    eng->mel_filters.shape[0] = mel_rows;
+    eng->mel_filters.shape[1] = 128;
+    eng->mel_filters.nbytes = (size_t)mf_len;
+    return 0;
 }
 
 int main(int argc, char *argv[]) {
     const char *model_dir = NULL;
-    const char *audio_path = NULL;
     const char *mel_filters_path = NULL;
+    const char **audio_paths = NULL;
+    int num_audio_paths = 0;
+    int audio_capacity = 0;
+    Engine eng;
+
+    memset(&eng, 0, sizeof(Engine));
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_dir = argv[++i];
         } else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
-            audio_path = argv[++i];
+            if (num_audio_paths == audio_capacity) {
+                int new_capacity = audio_capacity ? audio_capacity * 2 : 4;
+                const char **new_audio_paths = realloc(audio_paths, (size_t)new_capacity * sizeof(char *));
+                if (!new_audio_paths) {
+                    free(audio_paths);
+                    fprintf(stderr, "ERROR: Failed to grow audio path list\n");
+                    return 1;
+                }
+                audio_paths = new_audio_paths;
+                audio_capacity = new_capacity;
+            }
+            audio_paths[num_audio_paths++] = argv[++i];
         } else if (strcmp(argv[i], "--mel-filters") == 0 && i + 1 < argc) {
             mel_filters_path = argv[++i];
         } else {
             fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            free(audio_paths);
             usage(argv[0]);
         }
     }
 
-    if (!model_dir || !audio_path || !mel_filters_path) {
+    if (!model_dir || num_audio_paths == 0 || !mel_filters_path) {
+        free(audio_paths);
         usage(argv[0]);
     }
 
-    FILE *f = fopen(audio_path, "rb");
-    if (!f) {
-        fprintf(stderr, "ERROR: Cannot open audio file: %s\n", audio_path);
-        return 1;
-    }
-
-    fseek(f, 0, SEEK_END);
-    long audio_len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    int num_samples = audio_len / sizeof(float);
-    float *pcm = malloc(audio_len);
-    if (!pcm) {
-        fprintf(stderr, "ERROR: Failed to allocate PCM buffer\n");
-        fclose(f);
-        return 1;
-    }
-
-    if (fread(pcm, sizeof(float), num_samples, f) != (size_t)num_samples) {
-        fprintf(stderr, "ERROR: Failed to read PCM data\n");
-        free(pcm);
-        fclose(f);
-        return 1;
-    }
-    fclose(f);
-
-    fprintf(stderr, "Loaded audio: %d samples (%.2f seconds)\n", num_samples, num_samples / 16000.0f);
-
-    Engine eng;
-    memset(&eng, 0, sizeof(Engine));
-
     if (engine_init(&eng, model_dir) != 0) {
         fprintf(stderr, "ERROR: Failed to initialize engine\n");
-        free(pcm);
+        free(audio_paths);
         return 1;
     }
 
-    FILE *mf = fopen(mel_filters_path, "rb");
-    if (!mf) {
-        fprintf(stderr, "ERROR: Cannot open mel filters: %s\n", mel_filters_path);
+    if (load_mel_filters(&eng, mel_filters_path) != 0) {
         engine_free(&eng);
-        free(pcm);
+        free(audio_paths);
         return 1;
     }
 
-    fseek(mf, 0, SEEK_END);
-    long mf_len = ftell(mf);
-    fseek(mf, 0, SEEK_SET);
+    if (num_audio_paths == 1) {
+        float *pcm = NULL;
+        int num_samples = 0;
+        char *text;
 
-    int mel_rows = mf_len / sizeof(float) / 128;
-    float *mel_host = malloc(mf_len);
-    fread(mel_host, 1, mf_len, mf);
-    fclose(mf);
+        if (load_audio_file(audio_paths[0], &pcm, &num_samples) != 0) {
+            engine_free(&eng);
+            free(audio_paths);
+            return 1;
+        }
 
-    cudaMalloc(&eng.mel_filters.data, mf_len);
-    cudaMemcpy(eng.mel_filters.data, mel_host, mf_len, cudaMemcpyHostToDevice);
-    free(mel_host);
+        text = engine_transcribe(&eng, pcm, num_samples);
+        printf("%s\n", text);
 
-    eng.mel_filters.dtype = DTYPE_FP32;
-    eng.mel_filters.ndim = 2;
-    eng.mel_filters.shape[0] = mel_rows;
-    eng.mel_filters.shape[1] = 128;
-    eng.mel_filters.nbytes = mf_len;
+        free(text);
+        free(pcm);
+        engine_free(&eng);
+        free(audio_paths);
+        return 0;
+    }
 
-    fprintf(stderr, "Loaded mel filters: %d x 128\n", mel_rows);
+    {
+        AudioRequest *requests = calloc((size_t)num_audio_paths, sizeof(AudioRequest));
+        char **texts_by_seq_id = calloc((size_t)eng.max_seqs, sizeof(char *));
+        int submitted = 0;
 
-    char *text = engine_transcribe(&eng, pcm, num_samples);
+        if (!requests || !texts_by_seq_id) {
+            fprintf(stderr, "ERROR: Failed to allocate multi-audio request state\n");
+            free(requests);
+            free(texts_by_seq_id);
+            engine_free(&eng);
+            free(audio_paths);
+            return 1;
+        }
 
-    fprintf(stderr, "%s\n", text);
+        for (int i = 0; i < num_audio_paths; i++) {
+            float *pcm = NULL;
+            int num_samples = 0;
+            int seq_id;
 
-    free(text);
+            if (load_audio_file(audio_paths[i], &pcm, &num_samples) != 0) {
+                for (int j = 0; j < eng.max_seqs; j++) {
+                    free(texts_by_seq_id[j]);
+                }
+                free(requests);
+                free(texts_by_seq_id);
+                engine_free(&eng);
+                free(audio_paths);
+                return 1;
+            }
+
+            seq_id = engine_submit(&eng, pcm, num_samples);
+            free(pcm);
+            if (seq_id < 0) {
+                fprintf(stderr, "ERROR: Failed to submit audio: %s\n", audio_paths[i]);
+                for (int j = 0; j < eng.max_seqs; j++) {
+                    free(texts_by_seq_id[j]);
+                }
+                free(requests);
+                free(texts_by_seq_id);
+                engine_free(&eng);
+                free(audio_paths);
+                return 1;
+            }
+
+            requests[i].path = audio_paths[i];
+            requests[i].seq_id = seq_id;
+            submitted++;
+        }
+
+        while (submitted > 0) {
+            EngineResult results[MAIN_MAX_RESULTS];
+            int n_results = 0;
+            int finished = engine_step(&eng, results, &n_results, MAIN_MAX_RESULTS);
+
+            for (int i = 0; i < n_results; i++) {
+                if (results[i].seq_id >= 0 && results[i].seq_id < eng.max_seqs) {
+                    texts_by_seq_id[results[i].seq_id] = results[i].text;
+                    submitted--;
+                } else {
+                    free(results[i].text);
+                }
+            }
+
+            if (finished) {
+                break;
+            }
+        }
+
+        for (int i = 0; i < num_audio_paths; i++) {
+            int seq_id = requests[i].seq_id;
+            const char *text = (seq_id >= 0 && seq_id < eng.max_seqs && texts_by_seq_id[seq_id])
+                                   ? texts_by_seq_id[seq_id]
+                                   : "";
+            printf("%s: %s\n", requests[i].path, text);
+        }
+
+        for (int i = 0; i < eng.max_seqs; i++) {
+            free(texts_by_seq_id[i]);
+        }
+        free(requests);
+        free(texts_by_seq_id);
+    }
+
     engine_free(&eng);
-    free(pcm);
-
+    free(audio_paths);
     return 0;
 }

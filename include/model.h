@@ -2,13 +2,15 @@
 #define GLMASR_MODEL_H
 
 #include "types.h"
+#include "kv_pool.h"
 
 typedef struct {
     ModelConfig  cfg;
     WeightStore  ws;
-    KVCache      kv;
-    void        *cublas;       /* cublasHandle_t, opaque in C */
-    Tensor       dequant_buf;  /* reusable bf16 buffer for FP4 dequant */
+    KVPool      *kv_pool;       /* paged KV block pool (NULL until warmup) */
+    KVCache      kv;            /* legacy contiguous cache, kept for backward compat */
+    void        *cublas;        /* cublasHandle_t, opaque in C */
+    Tensor       dequant_buf;   /* reusable bf16 buffer for FP4 dequant */
 } Model;
 
 int   model_load(Model *m, const char *model_dir);

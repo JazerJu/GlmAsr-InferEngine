@@ -148,13 +148,6 @@ void model_config_from_json(const char *path, ModelConfig *cfg) {
 
     free(json);
 
-    printf("Model config loaded:\n");
-    printf("  Encoder: hidden=%d, layers=%d, heads=%d, ffn=%d\n",
-           cfg->enc_hidden, cfg->enc_layers, cfg->enc_heads, cfg->enc_ffn);
-    printf("  Decoder: hidden=%d, layers=%d, heads=%d, kv_heads=%d, ffn=%d\n",
-           cfg->dec_hidden, cfg->dec_layers, cfg->dec_heads, cfg->dec_kv_heads, cfg->dec_ffn);
-    printf("  Vocab: %d, audio_token: %d, pad_token: %d\n",
-           cfg->vocab_size, cfg->audio_token_id, cfg->pad_token_id);
 }
 
 int model_load(Model *m, const char *model_dir) {
@@ -188,8 +181,25 @@ int model_load(Model *m, const char *model_dir) {
     m->dequant_buf.shape[1] = m->cfg.dec_hidden;
     m->dequant_buf.nbytes = dequant_size;
 
-    /* Allocate KV cache: max 1024 tokens */
+    /* Allocate KV cache: max 1024 tokens (legacy contiguous) */
     kv_cache_alloc(&m->kv, &m->cfg, 1024);
+
+    /* Allocate paged KV pool (Phase 1: coexist with legacy, used by new decode path) */
+    m->kv_pool = calloc(1, sizeof(KVPool));
+    int num_blocks = kv_pool_warmup(KV_DEFAULT_BLOCK_SIZE,
+                                     m->cfg.dec_layers,
+                                     m->cfg.dec_kv_heads,
+                                     m->cfg.dec_head_dim);
+    if (num_blocks < 4) num_blocks = 4;  /* minimum for a single short request */
+    m->kv_pool->max_seqs = 1;
+    m->kv_pool->max_blocks_per_seq = num_blocks;
+    if (kv_pool_init(m->kv_pool, num_blocks, KV_DEFAULT_BLOCK_SIZE,
+                      m->cfg.dec_layers, m->cfg.dec_kv_heads,
+                      m->cfg.dec_head_dim) != 0) {
+        fprintf(stderr, "WARNING: kv_pool_init failed, using legacy KV only\n");
+        free(m->kv_pool);
+        m->kv_pool = NULL;
+    }
 
     return 0;
 }
@@ -210,6 +220,13 @@ void model_free(Model *m) {
         m->dequant_buf.data = NULL;
     }
 
-    /* Free KV cache */
+    /* Free KV cache (legacy) */
     kv_cache_free(&m->kv);
+
+    /* Free paged KV pool */
+    if (m->kv_pool) {
+        kv_pool_free(m->kv_pool);
+        free(m->kv_pool);
+        m->kv_pool = NULL;
+    }
 }

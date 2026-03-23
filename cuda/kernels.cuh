@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include "../include/types.h"
+#include "../include/kv_pool.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -103,12 +104,49 @@ void decoder_decode_step(cublasHandle_t handle, const WeightStore *ws,
                          KVCache *kv, __nv_bfloat16 *dequant_buf,
                          const ModelConfig *cfg);
 
+void decoder_prefill_paged(cublasHandle_t handle, const WeightStore *ws,
+                           __nv_bfloat16 *hidden, int seq_len,
+                           KVPool *pool, BlockTable *bt,
+                           __nv_bfloat16 *dequant_buf,
+                           const ModelConfig *cfg);
+
+void decoder_decode_step_paged(cublasHandle_t handle, const WeightStore *ws,
+                                __nv_bfloat16 *hidden,
+                                KVPool *pool, BlockTable *bt,
+                                int *d_seq_lens, int seq_idx,
+                                __nv_bfloat16 *dequant_buf,
+                                const ModelConfig *cfg);
+
+void decoder_decode_step_batched(cublasHandle_t handle, const WeightStore *ws,
+                                 bf16_t **query_ptrs,
+                                 KVPool *pool, BlockTable *bts,
+                                 int *d_seq_lens, int *h_seq_lens,
+                                 int num_seqs, int *seq_indices,
+                                 __nv_bfloat16 *dequant_buf,
+                                 const ModelConfig *cfg);
+
 void lm_head_argmax(const __nv_bfloat16 *hidden,
-                    const __nv_bfloat16 *lm_weight,
-                    int dim, int vocab_size, int *out_token);
+                     const __nv_bfloat16 *lm_weight,
+                     int dim, int vocab_size, int *out_token);
 
 void kv_cache_alloc(KVCache *kv, const ModelConfig *cfg, int max_seq);
 void kv_cache_free(KVCache *kv);
+
+void reshape_and_cache(uint16_t *key_cache, uint16_t *value_cache,
+                       const uint16_t *key, const uint16_t *value,
+                       const int64_t *slot_mapping,
+                       int num_tokens, int num_kv_heads,
+                       int head_dim, int block_size);
+
+void paged_decode_attention(uint16_t *out,
+                            const uint16_t *query,
+                            const uint16_t *key_cache,
+                            const uint16_t *value_cache,
+                            const int *block_tables,
+                            const int *seq_lens,
+                            int num_seqs, int num_q_heads,
+                            int num_kv_heads, int head_dim,
+                            int block_size, int max_blocks_per_seq);
 
 #ifdef __cplusplus
 }

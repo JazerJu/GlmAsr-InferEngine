@@ -177,7 +177,6 @@ int safetensors_load(const char *path, WeightStore *ws) {
 
     free(json);
     fclose(f);
-    fprintf(stderr, "Loaded %d tensors from %s\n", ws->count, path);
     return 0;
 }
 

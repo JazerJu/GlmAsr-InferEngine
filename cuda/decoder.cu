@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include "kernels.cuh"
+#include "../include/kv_pool.h"
 #include "../include/types.h"
 
 /* ---- scratch buffer state ---- */
@@ -152,8 +153,6 @@ static void allocate_decoder_buffers(int max_seq, int hidden_dim, int ffn_dim,
     CUDA_CHECK(cudaMalloc(&d_dec_gate_buf,   (size_t)max_seq * ffn_dim            * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_dec_up_buf,     (size_t)max_seq * ffn_dim            * sizeof(__nv_bfloat16)));
 
-    fprintf(stderr, "decoder buffers allocated: max_seq=%d hidden=%d ffn=%d q_heads=%d\n",
-            max_seq, hidden_dim, ffn_dim, q_heads);
     dec_buffers_allocated = true;
 }
 
@@ -396,8 +395,19 @@ static void fp4_proj(
                M, N, K);
 }
 
+static void get_paged_layer_cache(
+    KVPool *pool,
+    int layer,
+    __nv_bfloat16 **k_base,
+    __nv_bfloat16 **v_base)
+{
+    *k_base = (__nv_bfloat16 *)pool->k_cache + (size_t)layer * pool->layer_stride;
+    *v_base = (__nv_bfloat16 *)pool->v_cache + (size_t)layer * pool->layer_stride;
+}
+
+extern "C" {
+
 /* ---- decoder_prefill ---- */
-extern "C"
 void decoder_prefill(
     cublasHandle_t handle,
     const WeightStore *ws,
@@ -420,17 +430,10 @@ void decoder_prefill(
 
     kv->seq_len = seq_len;
 
-    fprintf(stderr, "decoder_prefill: seq_len=%d hidden=%d ffn=%d kv_hidden=%d\n",
-            seq_len, hidden_dim, ffn_dim, kv_hidden);
-    fflush(stderr);
-
     __nv_bfloat16 *layer_out = hidden;
     char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     for (int layer = 0; layer < num_layers; layer++) {
-        fprintf(stderr, "  dec layer %d/%d\n", layer, num_layers);
-        fflush(stderr);
-
         int n = seq_len * hidden_dim;
 
         /* ===== Self-Attention ===== */
@@ -564,6 +567,41 @@ void decoder_prefill(
     rmsnorm(hidden, hidden, (__nv_bfloat16 *)t_norm->data, 1e-5f, seq_len, hidden_dim);
 
     CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+void decoder_prefill_paged(
+    cublasHandle_t handle,
+    const WeightStore *ws,
+    __nv_bfloat16 *hidden,
+    int seq_len,
+    KVPool *pool,
+    BlockTable *bt,
+    __nv_bfloat16 *dequant_buf,
+    const ModelConfig *cfg)
+{
+    KVCache temp_kv;
+    LayerKV *temp_layers = (LayerKV *)calloc(cfg->dec_layers, sizeof(LayerKV));
+    int first_block = bt->h_table[0];
+
+    CHECK(temp_layers != NULL, "Failed to allocate temporary paged KV view");
+
+    temp_kv.layers = temp_layers;
+    temp_kv.seq_len = 0;
+    temp_kv.max_seq = bt->num_blocks * pool->block_size;
+
+    for (int layer = 0; layer < cfg->dec_layers; layer++) {
+        __nv_bfloat16 *k_base = (__nv_bfloat16 *)pool->k_cache +
+                                (size_t)layer * pool->layer_stride +
+                                (size_t)first_block * pool->block_stride;
+        __nv_bfloat16 *v_base = (__nv_bfloat16 *)pool->v_cache +
+                                (size_t)layer * pool->layer_stride +
+                                (size_t)first_block * pool->block_stride;
+        temp_layers[layer].k.data = k_base;
+        temp_layers[layer].v.data = v_base;
+    }
+
+    decoder_prefill(handle, ws, hidden, seq_len, &temp_kv, dequant_buf, cfg);
+    free(temp_layers);
 }
 
 void decoder_decode_step(
@@ -707,4 +745,398 @@ void decoder_decode_step(
 
     kv->seq_len += 1;
     CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+void decoder_decode_step_paged(
+    cublasHandle_t handle,
+    const WeightStore *ws,
+    __nv_bfloat16 *hidden,
+    KVPool *pool,
+    BlockTable *bt,
+    int *d_seq_lens,
+    int seq_idx,
+    __nv_bfloat16 *dequant_buf,
+    const ModelConfig *cfg)
+{
+    int hidden_dim   = cfg->dec_hidden;
+    int num_layers   = cfg->dec_layers;
+    int num_heads    = cfg->dec_heads;
+    int num_kv_heads = cfg->dec_kv_heads;
+    int head_dim     = cfg->dec_head_dim;
+    int ffn_dim      = cfg->dec_ffn;
+    int kv_hidden    = num_kv_heads * head_dim;
+    int seq_len      = 1;
+    int cached_len   = 0;
+    int64_t h_slot_mapping[1];
+    int64_t *d_slot_mapping = NULL;
+    __nv_bfloat16 *layer_out = hidden;
+    char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
+
+    CUDA_CHECK(cudaMemcpy(&cached_len, d_seq_lens + seq_idx, sizeof(int), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMalloc(&d_slot_mapping, sizeof(int64_t)));
+    build_slot_mapping(bt->h_table, bt->num_blocks, cached_len, 1,
+                       pool->block_size, h_slot_mapping, d_slot_mapping);
+
+    for (int layer = 0; layer < num_layers; layer++) {
+        __nv_bfloat16 *k_base = NULL;
+        __nv_bfloat16 *v_base = NULL;
+        __nv_bfloat16 *k_attn_base = NULL;
+        __nv_bfloat16 *v_attn_base = NULL;
+        int n = seq_len * hidden_dim;
+
+        CUDA_CHECK(cudaMemcpy(d_dec_residual, layer_out,
+                              n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice));
+
+        snprintf(w, sizeof(w), "language_model.model.layers.%d.input_layernorm.weight", layer);
+        const Tensor *tw = wget(ws, w);
+        rmsnorm(layer_out, layer_out, (__nv_bfloat16 *)tw->data, 1e-5f, seq_len, hidden_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
+        rope_decoder(d_dec_hidden_buf, NULL, cached_len, seq_len, num_heads, 0, head_dim);
+        int total_q = seq_len * num_heads * head_dim;
+        transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
+            d_dec_q_buf, d_dec_hidden_buf, seq_len, num_heads, head_dim);
+        CUDA_CHECK(cudaGetLastError());
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.k_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
+        rope_decoder(NULL, d_dec_k_buf, cached_len, seq_len, 0, num_kv_heads, head_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.v_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
+
+        get_paged_layer_cache(pool, layer, &k_base, &v_base);
+        k_attn_base = k_base + (size_t)bt->h_table[0] * pool->block_stride;
+        v_attn_base = v_base + (size_t)bt->h_table[0] * pool->block_stride;
+        reshape_and_cache((uint16_t *)k_base, (uint16_t *)v_base,
+                          (const uint16_t *)d_dec_k_buf, (const uint16_t *)d_dec_v_buf,
+                          d_slot_mapping, seq_len, num_kv_heads, head_dim, pool->block_size);
+
+        gqa_attention(handle, d_dec_q_buf,
+                      k_attn_base,
+                      v_attn_base,
+                      d_dec_attn_out,
+                      seq_len, cached_len + seq_len,
+                      num_heads, num_kv_heads, head_dim,
+                      false, cached_len);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
+        fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
+
+        residual_add(layer_out, layer_out, d_dec_residual, n);
+
+        CUDA_CHECK(cudaMemcpy(d_dec_residual, layer_out,
+                              n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice));
+
+        snprintf(w, sizeof(w), "language_model.model.layers.%d.post_attention_layernorm.weight", layer);
+        tw = wget(ws, w);
+        rmsnorm(layer_out, layer_out, (__nv_bfloat16 *)tw->data, 1e-5f, seq_len, hidden_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
+
+        silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, seq_len * ffn_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight",     layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
+        fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
+                 w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
+
+        residual_add(layer_out, layer_out, d_dec_residual, n);
+    }
+
+    const Tensor *t_norm = wget(ws, "language_model.model.norm.weight");
+    rmsnorm(hidden, hidden, (__nv_bfloat16 *)t_norm->data, 1e-5f, seq_len, hidden_dim);
+
+    cached_len += 1;
+    CUDA_CHECK(cudaMemcpy(d_seq_lens + seq_idx, &cached_len, sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaFree(d_slot_mapping));
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+void decoder_decode_step_batched(
+    cublasHandle_t handle,
+    const WeightStore *ws,
+    bf16_t **query_ptrs,
+    KVPool *pool,
+    BlockTable *bts,
+    int *d_seq_lens,
+    int *h_seq_lens,
+    int num_seqs,
+    int *seq_indices,
+    __nv_bfloat16 *dequant_buf,
+    const ModelConfig *cfg)
+{
+    int hidden_dim   = cfg->dec_hidden;
+    int num_layers   = cfg->dec_layers;
+    int num_heads    = cfg->dec_heads;
+    int num_kv_heads = cfg->dec_kv_heads;
+    int head_dim     = cfg->dec_head_dim;
+    int ffn_dim      = cfg->dec_ffn;
+    int kv_hidden    = num_kv_heads * head_dim;
+    size_t hidden_bytes;
+    size_t ffn_bytes;
+    size_t kv_bytes;
+    size_t block_table_bytes;
+    __nv_bfloat16 *d_hidden_batch = NULL;
+    __nv_bfloat16 *d_residual_batch = NULL;
+    __nv_bfloat16 *d_batched_query = NULL;
+    __nv_bfloat16 *d_batched_k = NULL;
+    __nv_bfloat16 *d_batched_v = NULL;
+    __nv_bfloat16 *d_batched_attn = NULL;
+    __nv_bfloat16 *d_gate_batch = NULL;
+    __nv_bfloat16 *d_up_batch = NULL;
+    int64_t *h_slot_mapping = NULL;
+    int64_t *d_slot_mapping = NULL;
+    int *h_total_seq_lens = NULL;
+    int *d_total_seq_lens = NULL;
+    int *d_batched_block_tables = NULL;
+    char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
+
+    if (num_seqs <= 0) {
+        return;
+    }
+
+    CHECK(query_ptrs != NULL, "decoder_decode_step_batched: query_ptrs is NULL");
+    CHECK(pool != NULL, "decoder_decode_step_batched: pool is NULL");
+    CHECK(bts != NULL, "decoder_decode_step_batched: bts is NULL");
+    CHECK(d_seq_lens != NULL, "decoder_decode_step_batched: d_seq_lens is NULL");
+    CHECK(h_seq_lens != NULL, "decoder_decode_step_batched: h_seq_lens is NULL");
+
+    hidden_bytes = (size_t)num_seqs * hidden_dim * sizeof(__nv_bfloat16);
+    ffn_bytes = (size_t)num_seqs * ffn_dim * sizeof(__nv_bfloat16);
+    kv_bytes = (size_t)num_seqs * kv_hidden * sizeof(__nv_bfloat16);
+    block_table_bytes = (size_t)num_seqs * pool->max_blocks_per_seq * sizeof(int);
+
+    h_slot_mapping = (int64_t *)malloc((size_t)num_seqs * sizeof(int64_t));
+    h_total_seq_lens = (int *)malloc((size_t)num_seqs * sizeof(int));
+    CHECK(h_slot_mapping != NULL, "decoder_decode_step_batched: failed to allocate host slot mapping");
+    CHECK(h_total_seq_lens != NULL, "decoder_decode_step_batched: failed to allocate host seq lens");
+
+    CUDA_CHECK(cudaMalloc(&d_hidden_batch, hidden_bytes));
+    CUDA_CHECK(cudaMalloc(&d_residual_batch, hidden_bytes));
+    CUDA_CHECK(cudaMalloc(&d_batched_query, hidden_bytes));
+    CUDA_CHECK(cudaMalloc(&d_batched_k, kv_bytes));
+    CUDA_CHECK(cudaMalloc(&d_batched_v, kv_bytes));
+    CUDA_CHECK(cudaMalloc(&d_batched_attn, hidden_bytes));
+    CUDA_CHECK(cudaMalloc(&d_gate_batch, ffn_bytes));
+    CUDA_CHECK(cudaMalloc(&d_up_batch, ffn_bytes));
+    CUDA_CHECK(cudaMalloc(&d_slot_mapping, (size_t)num_seqs * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&d_total_seq_lens, (size_t)num_seqs * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_batched_block_tables, block_table_bytes));
+
+    for (int seq = 0; seq < num_seqs; seq++) {
+        int cached_len = h_seq_lens[seq];
+        int logical_block;
+        int table_row;
+        const int *src_block_table;
+        int *dst_block_table;
+
+        CHECK(query_ptrs[seq] != NULL, "decoder_decode_step_batched: query_ptrs[%d] is NULL", seq);
+        CHECK(bts[seq].h_table != NULL, "decoder_decode_step_batched: bts[%d].h_table is NULL", seq);
+        CHECK(cached_len >= 0, "decoder_decode_step_batched: negative seq len for seq %d", seq);
+
+        logical_block = cached_len / pool->block_size;
+        CHECK(logical_block < bts[seq].num_blocks,
+              "decoder_decode_step_batched: seq %d length %d exceeds %d allocated blocks",
+              seq, cached_len, bts[seq].num_blocks);
+
+        h_slot_mapping[seq] = (int64_t)bts[seq].h_table[logical_block] * (int64_t)pool->block_size +
+                              (int64_t)(cached_len % pool->block_size);
+        h_total_seq_lens[seq] = cached_len + 1;
+
+        CUDA_CHECK(cudaMemcpy(d_hidden_batch + (size_t)seq * hidden_dim,
+                              query_ptrs[seq],
+                              (size_t)hidden_dim * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToDevice));
+
+        table_row = seq_indices ? seq_indices[seq] : bts[seq].seq_idx;
+        CHECK(table_row >= 0 && table_row < pool->max_seqs,
+              "decoder_decode_step_batched: invalid seq index %d for batch row %d",
+              table_row, seq);
+        src_block_table = pool->d_block_tables + (size_t)table_row * pool->max_blocks_per_seq;
+        dst_block_table = d_batched_block_tables + (size_t)seq * pool->max_blocks_per_seq;
+        CUDA_CHECK(cudaMemcpy(dst_block_table, src_block_table, block_table_bytes / (size_t)num_seqs,
+                              cudaMemcpyDeviceToDevice));
+    }
+
+    CUDA_CHECK(cudaMemcpy(d_slot_mapping, h_slot_mapping,
+                          (size_t)num_seqs * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_total_seq_lens, h_total_seq_lens,
+                          (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
+
+    for (int layer = 0; layer < num_layers; layer++) {
+        __nv_bfloat16 *k_base = NULL;
+        __nv_bfloat16 *v_base = NULL;
+        const Tensor *tw;
+
+        CUDA_CHECK(cudaMemcpy(d_residual_batch, d_hidden_batch,
+                              hidden_bytes, cudaMemcpyDeviceToDevice));
+
+        snprintf(w, sizeof(w), "language_model.model.layers.%d.input_layernorm.weight", layer);
+        tw = wget(ws, w);
+        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_batched_query, dequant_buf, d_hidden_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
+        for (int seq = 0; seq < num_seqs; seq++) {
+            rope_decoder(d_batched_query + (size_t)seq * hidden_dim, NULL,
+                         h_seq_lens[seq], 1, num_heads, 0, head_dim);
+        }
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.k_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_batched_k, dequant_buf, d_hidden_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
+        for (int seq = 0; seq < num_seqs; seq++) {
+            rope_decoder(NULL, d_batched_k + (size_t)seq * kv_hidden,
+                         h_seq_lens[seq], 1, 0, num_kv_heads, head_dim);
+        }
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.v_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_batched_v, dequant_buf, d_hidden_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
+
+        get_paged_layer_cache(pool, layer, &k_base, &v_base);
+        reshape_and_cache((uint16_t *)k_base, (uint16_t *)v_base,
+                          (const uint16_t *)d_batched_k, (const uint16_t *)d_batched_v,
+                          d_slot_mapping, num_seqs, num_kv_heads, head_dim, pool->block_size);
+
+        paged_decode_attention((uint16_t *)d_batched_attn,
+                               (const uint16_t *)d_batched_query,
+                               (const uint16_t *)k_base,
+                               (const uint16_t *)v_base,
+                               d_batched_block_tables,
+                               d_total_seq_lens,
+                               num_seqs, num_heads,
+                               num_kv_heads, head_dim,
+                               pool->block_size, pool->max_blocks_per_seq);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_hidden_batch, dequant_buf, d_batched_attn, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
+
+        residual_add(d_hidden_batch, d_hidden_batch, d_residual_batch, num_seqs * hidden_dim);
+
+        CUDA_CHECK(cudaMemcpy(d_residual_batch, d_hidden_batch,
+                              hidden_bytes, cudaMemcpyDeviceToDevice));
+
+        snprintf(w, sizeof(w), "language_model.model.layers.%d.post_attention_layernorm.weight", layer);
+        tw = wget(ws, w);
+        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_gate_batch, dequant_buf, d_hidden_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_up_batch, dequant_buf, d_hidden_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
+
+        silu_elementwise_mul(d_gate_batch, d_up_batch, num_seqs * ffn_dim);
+
+        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight", layer);
+        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
+        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
+        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
+        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
+        fp4_proj(handle, d_hidden_batch, dequant_buf, d_gate_batch, ws,
+                 w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, ffn_dim, true);
+
+        residual_add(d_hidden_batch, d_hidden_batch, d_residual_batch, num_seqs * hidden_dim);
+    }
+
+    {
+        const Tensor *t_norm = wget(ws, "language_model.model.norm.weight");
+        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)t_norm->data, 1e-5f, num_seqs, hidden_dim);
+    }
+
+    for (int seq = 0; seq < num_seqs; seq++) {
+        CUDA_CHECK(cudaMemcpy(query_ptrs[seq],
+                              d_hidden_batch + (size_t)seq * hidden_dim,
+                              (size_t)hidden_dim * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToDevice));
+        h_seq_lens[seq] = h_total_seq_lens[seq];
+    }
+    CUDA_CHECK(cudaMemcpy(d_seq_lens, h_total_seq_lens,
+                          (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK(cudaFree(d_hidden_batch));
+    CUDA_CHECK(cudaFree(d_residual_batch));
+    CUDA_CHECK(cudaFree(d_batched_query));
+    CUDA_CHECK(cudaFree(d_batched_k));
+    CUDA_CHECK(cudaFree(d_batched_v));
+    CUDA_CHECK(cudaFree(d_batched_attn));
+    CUDA_CHECK(cudaFree(d_gate_batch));
+    CUDA_CHECK(cudaFree(d_up_batch));
+    CUDA_CHECK(cudaFree(d_slot_mapping));
+    CUDA_CHECK(cudaFree(d_total_seq_lens));
+    CUDA_CHECK(cudaFree(d_batched_block_tables));
+    free(h_slot_mapping);
+    free(h_total_seq_lens);
+
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
 }

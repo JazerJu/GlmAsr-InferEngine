@@ -8,8 +8,8 @@ LDFLAGS  = -L/usr/local/cuda-12.8/lib64 -lcublas -lcublasLt -lcufft -lcudart -lm
 BUILD    = build
 TARGET   = glm_asr_infer
 
-C_SRC    = src/main.c src/safetensors.c src/tokenizer.c src/model.c src/engine.c
-CU_SRC   = cuda/kernels.cu cuda/mel.cu cuda/encoder.cu cuda/decoder.cu cuda/nvfp4_cutlass.cu
+C_SRC    = src/main.c src/safetensors.c src/tokenizer.c src/model.c src/engine.c src/kv_pool.c src/sequence.c src/scheduler.c
+CU_SRC   = cuda/kernels.cu cuda/mel.cu cuda/encoder.cu cuda/decoder.cu cuda/nvfp4_cutlass.cu cuda/paged_kv.cu
 
 C_OBJ    = $(patsubst src/%.c,$(BUILD)/%.o,$(C_SRC))
 CU_OBJ   = $(patsubst cuda/%.cu,$(BUILD)/%.cu.o,$(CU_SRC))

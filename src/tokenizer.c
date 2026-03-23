@@ -25,13 +25,15 @@ static int parse_hex_digit(char c) {
 }
 
 static char decode_unicode_escape(const char *s, char *out) {
-    if (s[0] != 'u' || s[1] != '0' || s[2] != '0') return 0;
+    if (s[0] != 'u') return 0;
 
-    int d1 = parse_hex_digit(s[3]);
-    int d2 = parse_hex_digit(s[4]);
-    if (d1 < 0 || d2 < 0) return 0;
+    int d1 = parse_hex_digit(s[1]);
+    int d2 = parse_hex_digit(s[2]);
+    int d3 = parse_hex_digit(s[3]);
+    int d4 = parse_hex_digit(s[4]);
+    if (d1 < 0 || d2 < 0 || d3 < 0 || d4 < 0) return 0;
 
-    uint16_t code = (d1 << 4) | d2;
+    uint16_t code = (d1 << 12) | (d2 << 8) | (d3 << 4) | d4;
 
     if (code < 0x80) {
         out[0] = (char)code;
@@ -40,6 +42,11 @@ static char decode_unicode_escape(const char *s, char *out) {
         out[0] = 0xC0 | (code >> 6);
         out[1] = 0x80 | (code & 0x3F);
         return 2;
+    } else if (code < 0x10000) {
+        out[0] = 0xE0 | (code >> 12);
+        out[1] = 0x80 | ((code >> 6) & 0x3F);
+        out[2] = 0x80 | (code & 0x3F);
+        return 3;
     }
     return 0;
 }
@@ -130,7 +137,6 @@ static int parse_vocab(const char *p, const char *end, char ***id_to_piece_out) 
             free(piece);
         }
     }
-    fprintf(stderr, "Loaded %d vocab entries\n", loaded);
     return 0;
 }
 
@@ -300,33 +306,77 @@ static int utf8_to_codepoint(const char *s, const char **end_out, unsigned int *
     return 0;
 }
 
+/*
+ * GPT-2 ByteLevel: exact inverse of Python bytes_to_unicode().
+ *
+ * Forward (byte → codepoint):
+ *   bytes 33-126      → codepoints 33-126      (printable ASCII)
+ *   bytes 161-172     → codepoints 161-172     (¡-¬)
+ *   bytes 174-255     → codepoints 174-255     (®-ÿ)
+ *   byte 0            → codepoint 256
+ *   byte 1            → codepoint 257
+ *   ...
+ *   byte 32           → codepoint 288          (space)
+ *   byte 127          → codepoint 289
+ *   bytes 128-160     → codepoints 290-322
+ *   byte 173          → codepoint 323
+ *
+ * We build a lookup table indexed by codepoint (0-323) → original byte.
+ * Codepoints outside this range are invalid and mapped to 0xFF sentinel.
+ */
+#define BYTELEVEL_MAX_CP 324
+
+static unsigned char g_bytelevel_inv[BYTELEVEL_MAX_CP];
+static int g_bytelevel_ready = 0;
+
+static void bytelevel_init(void) {
+    memset(g_bytelevel_inv, 0xFF, sizeof(g_bytelevel_inv));
+
+    /* Identity ranges: codepoint == byte value */
+    for (int b = 33; b <= 126; b++)  g_bytelevel_inv[b] = (unsigned char)b;
+    for (int b = 161; b <= 172; b++) g_bytelevel_inv[b] = (unsigned char)b;
+    for (int b = 174; b <= 255; b++) g_bytelevel_inv[b] = (unsigned char)b;
+
+    /* Non-identity: remaining bytes in iteration order 0..255 */
+    int n = 0;
+    for (int b = 0;   b <= 32;  b++) g_bytelevel_inv[256 + n++] = (unsigned char)b;
+    g_bytelevel_inv[256 + n++] = 127;       /* DEL */
+    for (int b = 128; b <= 160; b++) g_bytelevel_inv[256 + n++] = (unsigned char)b;
+    g_bytelevel_inv[256 + n++] = 173;       /* soft hyphen */
+
+    g_bytelevel_ready = 1;
+}
+
 static void bytelevel_decode(const char *piece, char *output) {
+    if (!g_bytelevel_ready) bytelevel_init();
+
     const char *p = piece;
     char *out = output;
 
     while (*p) {
         unsigned int cp = 0;
-        int len = utf8_to_codepoint(p, &p, &cp);
+        const char *next = p;
+        int len = utf8_to_codepoint(p, &next, &cp);
 
         if (len == 0) {
             p++;
             continue;
         }
 
-        if (cp == 0x0120) {
-            *out++ = ' ';
-        } else if (cp >= 0x0100 && cp <= 0x0137) {
-            *out++ = (char)(cp - 0x0100 + 0x80);
-        } else if (cp >= 0x0138 && cp <= 0x0148) {
-            *out++ = (char)(cp - 0x0138 + 0x9A);
-        } else {
-            if (len == 1) {
-                *out++ = (char)cp;
+        if (cp < BYTELEVEL_MAX_CP) {
+            unsigned char byte_val = g_bytelevel_inv[cp];
+            if (byte_val != 0xFF) {
+                *out++ = (char)byte_val;
             } else {
-                memcpy(out, p - len, len);
+                memcpy(out, p, len);
                 out += len;
             }
+        } else {
+            memcpy(out, p, len);
+            out += len;
         }
+
+        p = next;
     }
     *out = '\0';
 }

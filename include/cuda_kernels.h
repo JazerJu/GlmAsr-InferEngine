@@ -2,6 +2,7 @@
 #define GLMASR_CUDA_KERNELS_H
 
 #include <stdint.h>
+#include "kv_pool.h"
 
 extern void mel_spectrogram(const float *pcm, int num_samples,
                             const float *mel_filters_transposed,
@@ -92,11 +93,40 @@ extern void decoder_decode_step(void *handle, const void *ws,
                                 void *kv, uint16_t *dequant_buf,
                                 const void *cfg);
 
+extern void decoder_prefill_paged(void *handle, const void *ws,
+                                  uint16_t *hidden, int seq_len,
+                                  KVPool *pool, BlockTable *bt,
+                                  uint16_t *dequant_buf,
+                                  const void *cfg);
+
+extern void decoder_decode_step_paged(void *handle, const void *ws,
+                                      uint16_t *hidden,
+                                      KVPool *pool, BlockTable *bt,
+                                      int *d_seq_lens, int seq_idx,
+                                      uint16_t *dequant_buf,
+                                      const void *cfg);
+
 extern void lm_head_argmax(const uint16_t *hidden,
                            const uint16_t *lm_weight,
                            int dim, int vocab_size, int *out_token);
 
 extern void kv_cache_alloc(void *kv, const void *cfg, int max_seq);
 extern void kv_cache_free(void *kv);
+
+extern void reshape_and_cache(uint16_t *key_cache, uint16_t *value_cache,
+                              const uint16_t *key, const uint16_t *value,
+                              const int64_t *slot_mapping,
+                              int num_tokens, int num_kv_heads,
+                              int head_dim, int block_size);
+
+extern void paged_decode_attention(uint16_t *out,
+                                   const uint16_t *query,
+                                   const uint16_t *key_cache,
+                                   const uint16_t *value_cache,
+                                   const int *block_tables,
+                                   const int *seq_lens,
+                                   int num_seqs, int num_q_heads,
+                                   int num_kv_heads, int head_dim,
+                                   int block_size, int max_blocks_per_seq);
 
 #endif

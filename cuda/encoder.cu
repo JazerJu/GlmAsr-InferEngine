@@ -77,17 +77,6 @@ static void free_encoder_buffers() {
 
 /* softmax handled by softmax_inplace from kernels.cu */
 
-static void debug_print_bf16(const char *label, const __nv_bfloat16 *d_ptr, int n) {
-    __nv_bfloat16 tmp[16];
-    if (n > 16) n = 16;
-    cudaMemcpy(tmp, d_ptr, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost);
-    fprintf(stderr, "DEBUG %s:", label);
-    for (int i = 0; i < n; i++)
-        fprintf(stderr, " %.4f", __bfloat162float(tmp[i]));
-    fprintf(stderr, "\n");
-    fflush(stderr);
-}
-
 extern "C"
 void encoder_forward(
     cublasHandle_t handle,
@@ -119,11 +108,6 @@ void encoder_forward(
         int n = seq_len * hidden_dim;
         cudaMemcpy(d_residual, layer_out, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
 
-        if (layer == 0) {
-            cudaStreamSynchronize(0);
-            debug_print_bf16("L0_in[0,:4]", layer_out, 4);
-        }
-
         // 1. Input LayerNorm
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.input_layernorm.weight", layer);
         const Tensor *ln_w = ws_get_const(ws, name_buf);
@@ -134,11 +118,6 @@ void encoder_forward(
                   (__nv_bfloat16 *)ln_w->data,
                   ln_b ? (__nv_bfloat16 *)ln_b->data : NULL,
                   1e-5, seq_len, hidden_dim);
-
-        if (layer == 0) {
-            cudaStreamSynchronize(0);
-            debug_print_bf16("L0_after_ln[0,:4]", layer_out, 4);
-        }
 
         // 2. Q, K, V projections
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.q_proj.weight", layer);
@@ -207,11 +186,6 @@ void encoder_forward(
         // 9. Add residual
         residual_add(layer_out, layer_out, d_residual, n);
 
-        if (layer == 0) {
-            cudaStreamSynchronize(0);
-            debug_print_bf16("L0_after_attn[0,:4]", layer_out, 4);
-        }
-
         // ===== FFN Block =====
 
         // Store residual again
@@ -249,12 +223,6 @@ void encoder_forward(
         // 14. Add residual
         residual_add(layer_out, layer_out, d_residual, n);
 
-        if (layer == 0 || layer == 1 || layer == 31) {
-            cudaStreamSynchronize(0);
-            char lbl[64];
-            snprintf(lbl, sizeof(lbl), "L%d_out[0,:4]", layer);
-            debug_print_bf16(lbl, layer_out, 4);
-        }
     }
 
     // Final LayerNorm
