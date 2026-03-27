@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <sys/time.h>
 
 #include "/usr/local/cuda-12.8/include/cuda_runtime.h"
 
@@ -240,6 +241,8 @@ int main(int argc, char *argv[]) {
     }
 
     {
+        struct timeval t_start, t_end;
+        double infer_ms;
         AudioRequest *requests = calloc((size_t)num_audio_paths, sizeof(AudioRequest));
         char **texts_by_seq_id = calloc((size_t)eng.max_seqs, sizeof(char *));
         int submitted = 0;
@@ -252,6 +255,8 @@ int main(int argc, char *argv[]) {
             free(audio_paths);
             return 1;
         }
+
+        gettimeofday(&t_start, NULL);
 
         for (int i = 0; i < num_audio_paths; i++) {
             float *pcm = NULL;
@@ -306,6 +311,12 @@ int main(int argc, char *argv[]) {
                 break;
             }
         }
+
+        gettimeofday(&t_end, NULL);
+        infer_ms = (t_end.tv_sec - t_start.tv_sec) * 1000.0 +
+                   (t_end.tv_usec - t_start.tv_usec) / 1000.0;
+        fprintf(stderr, "INFER_TIME: %.1f ms (%d samples, %.2f ms/sample)\n",
+                infer_ms, num_audio_paths, infer_ms / num_audio_paths);
 
         for (int i = 0; i < num_audio_paths; i++) {
             int seq_id = requests[i].seq_id;

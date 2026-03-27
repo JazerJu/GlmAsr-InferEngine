@@ -33,6 +33,8 @@ typedef struct {
     Sequence **seqs;
     int        num_seqs;
     StepType   type;
+    int       *seq_input_lens;    /* [num_seqs] input tokens for this step */
+    int       *seq_cached_lens;   /* [num_seqs] cached KV length (for attention) */
 } ScheduleResult;
 
 void scheduler_init(Scheduler *sch, KVPool *pool,

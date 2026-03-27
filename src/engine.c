@@ -341,6 +341,66 @@ static int prefill_sequence(Engine *eng,
     return 0;
 }
 
+/* Forward declaration */
+static int decode_batch(Engine *eng, ScheduleResult *sr,
+                        const Tensor *embed_tokens, const Tensor *lm_head_w);
+
+/*
+ * Mixed batch handler - processes both prefill and decode sequences.
+ * Prefill sequences: have input_len > 1 (prompt tokens)
+ * Decode sequences: have input_len = 1 (single new token)
+ */
+static int mixed_batch(Engine *eng,
+                       ScheduleResult *sr,
+                       const Tensor *embed_tokens,
+                       const Tensor *lm_head_w) {
+    int num_prefill = 0;
+    int num_decode = 0;
+
+    /* Count prefill vs decode sequences */
+    for (int i = 0; i < sr->num_seqs; i++) {
+        if (sr->seq_input_lens[i] > 1) {
+            num_prefill++;
+        } else {
+            num_decode++;
+        }
+    }
+
+    /* Process prefill sequences first (they need full prompt embedding) */
+    for (int i = 0; i < sr->num_seqs; i++) {
+        if (sr->seq_input_lens[i] > 1) {
+            prefill_sequence(eng, sr->seqs[i], embed_tokens, lm_head_w);
+        }
+    }
+
+    /* Process decode sequences together (if any) */
+    if (num_decode > 0) {
+        ScheduleResult decode_sr;
+        decode_sr.seqs = malloc(num_decode * sizeof(Sequence *));
+        decode_sr.seq_input_lens = malloc(num_decode * sizeof(int));
+        decode_sr.seq_cached_lens = malloc(num_decode * sizeof(int));
+        decode_sr.num_seqs = 0;
+        decode_sr.type = STEP_DECODE;
+
+        for (int i = 0; i < sr->num_seqs; i++) {
+            if (sr->seq_input_lens[i] == 1) {
+                decode_sr.seqs[decode_sr.num_seqs] = sr->seqs[i];
+                decode_sr.seq_input_lens[decode_sr.num_seqs] = sr->seq_input_lens[i];
+                decode_sr.seq_cached_lens[decode_sr.num_seqs] = sr->seq_cached_lens[i];
+                decode_sr.num_seqs++;
+            }
+        }
+
+        decode_batch(eng, &decode_sr, embed_tokens, lm_head_w);
+
+        free(decode_sr.seqs);
+        free(decode_sr.seq_input_lens);
+        free(decode_sr.seq_cached_lens);
+    }
+
+    return 0;
+}
+
 static int decode_batch(Engine *eng,
                         ScheduleResult *sr,
                         const Tensor *embed_tokens,
@@ -643,13 +703,8 @@ int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_resu
         return 1;
     }
 
-    if (sr->type == STEP_PREFILL) {
-        for (int i = 0; i < sr->num_seqs; i++) {
-            prefill_sequence(eng, sr->seqs[i], embed_tokens, lm_head_w);
-        }
-    } else {
-        decode_batch(eng, sr, embed_tokens, lm_head_w);
-    }
+    /* Mixed batch: handle both prefill and decode sequences together */
+    mixed_batch(eng, sr, embed_tokens, lm_head_w);
 
     scheduler_postprocess(&eng->scheduler, sr);
 
