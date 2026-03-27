@@ -5,9 +5,9 @@
  * Target: RTX 5070 Ti (SM120, Blackwell), CUDA 12.8
  * 
  * Input: float *pcm (GPU), int num_samples, float *mel_filters_transposed (GPU)
- * Output: __nv_bfloat16 *mel_out in shape [128, 3000] (pad short audio to 3000 frames)
+ * Output: __nv_bfloat16 *mel_out in shape [128, n_frames] (n_frames computed from num_samples)
  * 
- * Parameters: N_FFT=400, HOP=160, N_MELS=128, N_FRAMES=3000
+ * Parameters: N_FFT=400, HOP=160, N_MELS=128, max N_FRAMES=3000
  */
 
 #include <cuda_runtime.h>
@@ -29,7 +29,7 @@
 #define N_MELS 128
 #define N_FRAMES 3000
 #define N_FFT_HALF (N_FFT / 2 + 1)  // 201 for FFT size 400
-#define MAX_SAMPLES (N_FRAMES * HOP + N_FFT)  // Maximum samples for 3000 frames
+#define MAX_SAMPLES (N_FRAMES * HOP + N_FFT)  // Capacity cap (unused at runtime now)
 
 #define EPS 1e-10f
 #define DB_RANGE 8.0f
@@ -127,8 +127,8 @@ __global__ void float_to_bf16_kernel(__nv_bfloat16 *out, const float *in, int n_
     if (globalX >= n_frames || globalY >= N_MELS) return;
     
     int idx = globalY * n_frames + globalX;
-    // Output is always [N_MELS, N_FRAMES] = [128, 3000]
-    int out_idx = globalY * N_FRAMES + globalX;
+    // Output pitch matches actual n_frames (not max capacity)
+    int out_idx = globalY * n_frames + globalX;
     
     out[out_idx] = __float2bfloat16(in[idx]);
 }
@@ -143,15 +143,17 @@ __global__ void float_to_bf16_kernel(__nv_bfloat16 *out, const float *in, int n_
  *                           This is the transposed mel filterbank
  * 
  * Output:
- *   - mel_out: bf16 array on GPU, shape [N_MELS, N_FRAMES] = [128, 3000]
- *   - out_frames: actual number of frames computed
+ *   - mel_out: bf16 array on GPU, shape [N_MELS, n_frames]
+ *   - out_frames: actual number of frames computed (≤ N_FRAMES)
  * ============================================================================ */
 extern "C"
 void mel_spectrogram(const float *pcm, int num_samples,
                      const float *mel_filters_transposed,
                      __nv_bfloat16 *mel_out, int *out_frames) {
-    // Calculate number of frames from num_samples
-    int n_frames = N_FRAMES;
+    // Calculate actual number of frames from input length
+    // Standard STFT: n_frames = floor((num_samples - N_FFT) / HOP) + 1
+    int n_frames = (num_samples >= N_FFT) ? (num_samples - N_FFT) / HOP + 1 : 1;
+    if (n_frames > N_FRAMES) n_frames = N_FRAMES;  // cap at max capacity
     
     *out_frames = n_frames;
     
@@ -172,17 +174,14 @@ void mel_spectrogram(const float *pcm, int num_samples,
     int stft_size = n_frames * N_FFT_HALF * sizeof(cufftComplex);
     int mel_size = N_MELS * n_frames * sizeof(float);
     
-    CUDA_CHECK(cudaMalloc(&d_audio, MAX_SAMPLES * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_audio, (size_t)num_samples * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_windowed, windowed_size));
     CUDA_CHECK(cudaMalloc(&d_stft, stft_size));
     CUDA_CHECK(cudaMalloc(&d_mel, mel_size));
     CUDA_CHECK(cudaMalloc(&d_max, sizeof(float)));
     
-    // Copy audio to GPU
-    // Pad with zeros if needed
-    CUDA_CHECK(cudaMemset(d_audio, 0, MAX_SAMPLES * sizeof(float)));
-    int copy_samples = num_samples < MAX_SAMPLES ? num_samples : MAX_SAMPLES;
-    CUDA_CHECK(cudaMemcpy(d_audio, pcm, copy_samples * sizeof(float), cudaMemcpyDeviceToDevice));
+    // Copy audio to GPU — no memset needed, windowing kernel handles out-of-bounds
+    CUDA_CHECK(cudaMemcpy(d_audio, pcm, (size_t)num_samples * sizeof(float), cudaMemcpyDeviceToDevice));
     
     // CUB temp storage for max reduction
     size_t temp_storage_bytes = 0;
@@ -221,7 +220,6 @@ void mel_spectrogram(const float *pcm, int num_samples,
     CUDA_CHECK(cudaGetLastError());
     
     // 6. Convert float32 to bf16 and output
-    // Output is always [N_MELS, N_FRAMES] = [128, 3000]
     dim3 conv_block(32, 8);
     dim3 conv_grid((n_frames + conv_block.x - 1) / conv_block.x,
                    (N_MELS + conv_block.y - 1) / conv_block.y);

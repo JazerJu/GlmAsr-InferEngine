@@ -192,8 +192,6 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     int conv2_out_len;
     int enc_seq_len;
     int n_concat;
-    int actual_mel_frames;
-    int actual_enc_frames;
     int actual_audio_tokens;
     cudaError_t err;
 
@@ -272,15 +270,8 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     cudaFree(concat_out);
     concat_out = NULL;
 
-    actual_mel_frames = num_samples / 160;
-    if (actual_mel_frames > 3000) {
-        actual_mel_frames = 3000;
-    }
-    actual_enc_frames = (actual_mel_frames + 1) / 2;
-    actual_audio_tokens = actual_enc_frames / 4;
-    if (actual_audio_tokens > n_concat) {
-        actual_audio_tokens = n_concat;
-    }
+    /* No padding — all computed frames are real audio */
+    actual_audio_tokens = n_concat;
 
     *out_n_audio_tokens = actual_audio_tokens;
     return proj2;
