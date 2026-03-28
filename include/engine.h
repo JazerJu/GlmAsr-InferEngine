@@ -40,6 +40,7 @@ typedef struct {
 
 int   engine_init(Engine *eng, const char *model_dir);
 void  engine_free(Engine *eng);
+void  engine_reset_batch(Engine *eng);
 int   engine_submit(Engine *eng, const float *pcm, int num_samples);
 int   engine_step(Engine *eng, EngineResult *results, int *n_results, int max_results);
 

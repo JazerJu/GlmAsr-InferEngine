@@ -130,6 +130,27 @@ void kv_pool_free(KVPool *pool) {
     kv_pool_reset(pool);
 }
 
+void kv_pool_zero_cache(KVPool *pool) {
+    if (pool == NULL) return;
+    if (pool->k_cache && pool->per_layer_bytes > 0) {
+        for (int l = 0; l < pool->num_layers; l++) {
+            char *layer_ptr = (char *)pool->k_cache + (size_t)l * pool->layer_stride;
+            cudaMemset(layer_ptr, 0, pool->per_layer_bytes);
+        }
+    }
+    if (pool->v_cache && pool->per_layer_bytes > 0) {
+        for (int l = 0; l < pool->num_layers; l++) {
+            char *layer_ptr = (char *)pool->v_cache + (size_t)l * pool->layer_stride;
+            cudaMemset(layer_ptr, 0, pool->per_layer_bytes);
+        }
+    }
+    if (pool->d_block_tables && pool->max_seqs > 0 && pool->max_blocks_per_seq > 0) {
+        cudaMemset(pool->d_block_tables, 0,
+                   (size_t)pool->max_seqs * (size_t)pool->max_blocks_per_seq * sizeof(int));
+    }
+    cudaDeviceSynchronize();
+}
+
 int kv_pool_alloc_block(KVPool *pool) {
     if (pool == NULL || pool->free_top == 0) {
         return -1;

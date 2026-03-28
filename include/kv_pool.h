@@ -63,6 +63,9 @@ int kv_pool_init(KVPool *pool, int num_blocks, int block_size,
 /* Free all GPU memory. */
 void kv_pool_free(KVPool *pool);
 
+/* Zero out all KV cache data (for reuse across batches). */
+void kv_pool_zero_cache(KVPool *pool);
+
 /* ---- Block allocation ---- */
 
 /* Allocate one block. Returns block_id >= 0, or -1 if exhausted. */

@@ -154,16 +154,23 @@ void scheduler_free(Scheduler *sch) {
     memset(sch, 0, sizeof(*sch));
 }
 
-void scheduler_add(Scheduler *sch, Sequence *seq) {
-    static int next_seq_idx = 0;
+static int g_next_seq_idx = 0;
 
+void scheduler_add(Scheduler *sch, Sequence *seq) {
     if (sch == NULL || seq == NULL || sch->waiting_len >= sch->max_seqs) {
         return;
     }
 
     seq->status = SEQ_WAITING;
-    seq->seq_idx = next_seq_idx++;
+    seq->seq_idx = g_next_seq_idx++;
     sch->waiting[sch->waiting_len++] = seq;
+}
+
+void scheduler_reset(Scheduler *sch) {
+    if (!sch) return;
+    sch->waiting_len = 0;
+    sch->running_len = 0;
+    g_next_seq_idx = 0;
 }
 
 /*

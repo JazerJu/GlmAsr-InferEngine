@@ -42,6 +42,8 @@ void scheduler_init(Scheduler *sch, KVPool *pool,
 
 void scheduler_free(Scheduler *sch);
 
+void scheduler_reset(Scheduler *sch);
+
 void scheduler_add(Scheduler *sch, Sequence *seq);
 
 /*

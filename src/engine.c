@@ -651,6 +651,21 @@ void engine_free(Engine *eng) {
     eng->sequences_done = 0;
 }
 
+void engine_reset_batch(Engine *eng) {
+    int i;
+    if (!eng) return;
+    eng->next_seq_id = 0;
+    eng->sequences_ready = 0;
+    eng->sequences_done = 0;
+    scheduler_reset(&eng->scheduler);
+    for (i = 0; i < eng->max_seqs; i++) {
+        seq_free(&eng->sequences[i]);
+    }
+    if (eng->model && eng->model->kv_pool) {
+        kv_pool_zero_cache(eng->model->kv_pool);
+    }
+}
+
 int engine_submit(Engine *eng, const float *pcm, int num_samples) {
     ModelConfig *cfg;
     Sequence *seq;
