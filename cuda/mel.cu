@@ -14,7 +14,7 @@
 #include <cuda_bf16.h>
 #include <cufft.h>
 #include <cmath>
-#include <cub/cub.cuh>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "../include/types.h"
@@ -35,6 +35,9 @@
 #define DB_RANGE 8.0f
 #define SCALE 4.0f
 
+#define WARP_SIZE 32
+#define MEL_REDUCE_BLOCK 256
+
 #define CUDA_CHECK(call) \
     do { \
         cudaError_t err = call; \
@@ -53,8 +56,8 @@ static float *mel_d_windowed = NULL;
 static cufftComplex *mel_d_stft = NULL;
 static float *mel_d_mel = NULL;
 static float *mel_d_max = NULL;
-static void *mel_d_cub_temp = NULL;
-static size_t mel_cub_temp_bytes = 0;
+static float *mel_d_block_maxima = NULL;
+static int mel_d_block_maxima_count = 0;
 static bool mel_buffers_allocated = false;
 
 static void mel_allocate_buffers() {
@@ -64,12 +67,8 @@ static void mel_allocate_buffers() {
     CUDA_CHECK(cudaMalloc(&mel_d_stft, (size_t)N_FRAMES * N_FFT_HALF * sizeof(cufftComplex)));
     CUDA_CHECK(cudaMalloc(&mel_d_mel, (size_t)N_MELS * N_FRAMES * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&mel_d_max, sizeof(float)));
-
-    mel_d_cub_temp = NULL;
-    mel_cub_temp_bytes = 0;
-    cub::DeviceReduce::Max(mel_d_cub_temp, mel_cub_temp_bytes,
-                           mel_d_mel, mel_d_max, N_MELS * N_FRAMES);
-    CUDA_CHECK(cudaMalloc(&mel_d_cub_temp, mel_cub_temp_bytes));
+    mel_d_block_maxima_count = (N_MELS * N_FRAMES + MEL_REDUCE_BLOCK - 1) / MEL_REDUCE_BLOCK;
+    CUDA_CHECK(cudaMalloc(&mel_d_block_maxima, (size_t)mel_d_block_maxima_count * sizeof(float)));
     mel_buffers_allocated = true;
 }
 
@@ -80,13 +79,13 @@ extern "C" void mel_cleanup() {
     cudaFree(mel_d_stft);
     cudaFree(mel_d_mel);
     cudaFree(mel_d_max);
-    cudaFree(mel_d_cub_temp);
+    cudaFree(mel_d_block_maxima);
     mel_d_windowed = NULL;
     mel_d_stft = NULL;
     mel_d_mel = NULL;
     mel_d_max = NULL;
-    mel_d_cub_temp = NULL;
-    mel_cub_temp_bytes = 0;
+    mel_d_block_maxima = NULL;
+    mel_d_block_maxima_count = 0;
     mel_buffers_allocated = false;
 }
 
@@ -139,40 +138,75 @@ __global__ void mel_kernel(const cufftComplex *stft, float *mel, int n_frames) {
 }
 
 /* ============================================================================
- * Normalization kernel: Normalize mel spectrogram to [0, 1]
- * Uses global max for normalization
+ * Block-level max reduce (pass 1): replaces CUB DeviceReduce::Max
+ * Each block finds max in its chunk using warp shuffle
  * ============================================================================ */
-__global__ void normalize_kernel(float *mel, const float *d_max_ptr, int n_frames) {
-    int globalX = blockIdx.x * blockDim.x + threadIdx.x;
-    int globalY = blockIdx.y * blockDim.y + threadIdx.y;
-    
-    if (globalX >= n_frames || globalY >= N_MELS) return;
-    
-    float max_val = *d_max_ptr;
-    int idx = globalY * n_frames + globalX;
-    float val = mel[idx];
-    
-    // Clamping & Normalization
-    val = fmaxf(val, max_val - DB_RANGE);
-    val = (val + SCALE) / SCALE;
-    
-    mel[idx] = val;
+__global__ void block_max_kernel(const float *input, float *block_maxima, int n) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    float my_max = -FLT_MAX;
+
+    for (int i = tid; i < n; i += stride) {
+        my_max = fmaxf(my_max, input[i]);
+    }
+
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        my_max = fmaxf(my_max, __shfl_down_sync(0xFFFFFFFF, my_max, offset));
+    }
+
+    __shared__ float warp_results[MEL_REDUCE_BLOCK / WARP_SIZE];
+    int lane = threadIdx.x % WARP_SIZE;
+    int warp_id = threadIdx.x / WARP_SIZE;
+    if (lane == 0) {
+        warp_results[warp_id] = my_max;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        my_max = (threadIdx.x < (MEL_REDUCE_BLOCK / WARP_SIZE)) ? warp_results[threadIdx.x] : -FLT_MAX;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            my_max = fmaxf(my_max, __shfl_down_sync(0xFFFFFFFF, my_max, offset));
+        }
+        if (threadIdx.x == 0) {
+            block_maxima[blockIdx.x] = my_max;
+        }
+    }
 }
 
 /* ============================================================================
- * Float32 to BF16 conversion kernel
+ * Final max reduce (pass 2): single block reduces block maxima to global max
  * ============================================================================ */
-__global__ void float_to_bf16_kernel(__nv_bfloat16 *out, const float *in, int n_frames) {
-    int globalX = blockIdx.x * blockDim.x + threadIdx.x;
-    int globalY = blockIdx.y * blockDim.y + threadIdx.y;
+__global__ void final_max_kernel(const float *block_maxima, float *global_max, int n_blocks) {
+    float my_max = -FLT_MAX;
+    for (int i = threadIdx.x; i < n_blocks; i += blockDim.x) {
+        my_max = fmaxf(my_max, block_maxima[i]);
+    }
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        my_max = fmaxf(my_max, __shfl_down_sync(0xFFFFFFFF, my_max, offset));
+    }
+    if (threadIdx.x == 0) {
+        *global_max = my_max;
+    }
+}
+
+/* ============================================================================
+ * Normalize + BF16 conversion (fused kernel, replaces 2 separate launches)
+ * ============================================================================ */
+__global__ void normalize_bf16_kernel(__nv_bfloat16 *out, const float *mel,
+                                       const float *d_global_max, int n_frames) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
     
-    if (globalX >= n_frames || globalY >= N_MELS) return;
+    if (x >= n_frames || y >= N_MELS) return;
     
-    int idx = globalY * n_frames + globalX;
-    // Output pitch matches actual n_frames (not max capacity)
-    int out_idx = globalY * n_frames + globalX;
+    int idx = y * n_frames + x;
+    float val = mel[idx];
+    float max_val = *d_global_max;
     
-    out[out_idx] = __float2bfloat16(in[idx]);
+    val = fmaxf(val, max_val - DB_RANGE);
+    val = (val + SCALE) / SCALE;
+    
+    out[idx] = __float2bfloat16(val);
 }
 
 /* ============================================================================
@@ -225,23 +259,25 @@ void mel_spectrogram(const float *pcm, int num_samples,
     mel_kernel<<<n_frames, N_MELS>>>(mel_d_stft, mel_d_mel, n_frames);
     CUDA_CHECK(cudaGetLastError());
     
-    // 4. Find global max for normalization
-    size_t temp_bytes = mel_cub_temp_bytes;
-    cub::DeviceReduce::Max(mel_d_cub_temp, temp_bytes, mel_d_mel, mel_d_max, N_MELS * n_frames);
-    CUDA_CHECK(cudaGetLastError());
+    // 4. Two-pass max reduce (replaces CUB DeviceReduce::Max)
+    {
+        int total = N_MELS * n_frames;
+        int n_blocks = (total + MEL_REDUCE_BLOCK - 1) / MEL_REDUCE_BLOCK;
+        block_max_kernel<<<n_blocks, MEL_REDUCE_BLOCK>>>(mel_d_mel, mel_d_block_maxima, total);
+        CUDA_CHECK(cudaGetLastError());
+        if (n_blocks == 1) {
+            CUDA_CHECK(cudaMemcpy(mel_d_max, mel_d_block_maxima, sizeof(float), cudaMemcpyDeviceToDevice));
+        } else {
+            final_max_kernel<<<1, MEL_REDUCE_BLOCK>>>(mel_d_block_maxima, mel_d_max, n_blocks);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
     
-    // 5. Normalize mel spectrogram
+    // 5. Normalize + convert to BF16 (fused, replaces 2 separate launches)
     dim3 norm_block(32, 8);
     dim3 norm_grid((n_frames + norm_block.x - 1) / norm_block.x, 
                    (N_MELS + norm_block.y - 1) / norm_block.y);
-    normalize_kernel<<<norm_grid, norm_block>>>(mel_d_mel, mel_d_max, n_frames);
-    CUDA_CHECK(cudaGetLastError());
-    
-    // 6. Convert float32 to bf16 and output
-    dim3 conv_block(32, 8);
-    dim3 conv_grid((n_frames + conv_block.x - 1) / conv_block.x,
-                   (N_MELS + conv_block.y - 1) / conv_block.y);
-    float_to_bf16_kernel<<<conv_grid, conv_block>>>(mel_out, mel_d_mel, n_frames);
+    normalize_bf16_kernel<<<norm_grid, norm_block>>>(mel_out, mel_d_mel, mel_d_max, n_frames);
     CUDA_CHECK(cudaGetLastError());
 
     cufftDestroy(plan);
