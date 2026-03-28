@@ -59,6 +59,8 @@ static float *mel_d_max = NULL;
 static float *mel_d_block_maxima = NULL;
 static int mel_d_block_maxima_count = 0;
 static bool mel_filters_uploaded = false;
+static cufftHandle mel_fft_plan = {};
+static bool mel_fft_plan_created = false;
 static bool mel_buffers_allocated = false;
 
 static void mel_allocate_buffers() {
@@ -70,6 +72,14 @@ static void mel_allocate_buffers() {
     CUDA_CHECK(cudaMalloc(&mel_d_max, sizeof(float)));
     mel_d_block_maxima_count = (N_MELS * N_FRAMES + MEL_REDUCE_BLOCK - 1) / MEL_REDUCE_BLOCK;
     CUDA_CHECK(cudaMalloc(&mel_d_block_maxima, (size_t)mel_d_block_maxima_count * sizeof(float)));
+    // cuFFT plan for max frames (reused across calls)
+    int n[] = {N_FFT};
+    cufftResult cr = cufftPlanMany(&mel_fft_plan, 1, n, NULL, 1, N_FFT, NULL, 1, N_FFT_HALF, CUFFT_R2C, N_FRAMES);
+    if (cr != CUFFT_SUCCESS) {
+        fprintf(stderr, "CUDA error at %s:%d: cuFFT plan creation failed (%d)\n", __FILE__, __LINE__, (int)cr);
+        exit(1);
+    }
+    mel_fft_plan_created = true;
     mel_buffers_allocated = true;
 }
 
@@ -81,6 +91,10 @@ extern "C" void mel_cleanup() {
     cudaFree(mel_d_mel);
     cudaFree(mel_d_max);
     cudaFree(mel_d_block_maxima);
+    if (mel_fft_plan_created) {
+        cufftDestroy(mel_fft_plan);
+        mel_fft_plan_created = false;
+    }
     mel_d_windowed = NULL;
     mel_d_stft = NULL;
     mel_d_mel = NULL;
@@ -244,19 +258,12 @@ void mel_spectrogram(const float *pcm, int num_samples,
         mel_filters_uploaded = true;
     }
     
-    // Create cuFFT plan for R2C FFT
-    cufftHandle plan;
-    int n[] = {N_FFT};
-    cufftPlanMany(&plan, 1, n, NULL, 1, N_FFT, NULL, 1, N_FFT_HALF, CUFFT_R2C, n_frames);
-    
-    // ========== Kernel Pipeline ==========
-    
-    // 1. Windowing: apply Hann window to each frame
+    // 1. Windowing
     window_kernel<<<n_frames, N_FFT>>>(pcm, mel_d_windowed, num_samples, n_frames);
     CUDA_CHECK(cudaGetLastError());
     
-    // 2. FFT: R2C transform
-    cufftExecR2C(plan, (cufftReal *)mel_d_windowed, mel_d_stft);
+    // 2. FFT (reuse persistent plan)
+    cufftExecR2C(mel_fft_plan, (cufftReal *)mel_d_windowed, mel_d_stft);
     CUDA_CHECK(cudaGetLastError());
     
     // 3. Mel filterbank: apply mel filters to STFT magnitude squared
@@ -283,6 +290,4 @@ void mel_spectrogram(const float *pcm, int num_samples,
                    (N_MELS + norm_block.y - 1) / norm_block.y);
     normalize_bf16_kernel<<<norm_grid, norm_block>>>(mel_out, mel_d_mel, mel_d_max, n_frames);
     CUDA_CHECK(cudaGetLastError());
-
-    cufftDestroy(plan);
 }
