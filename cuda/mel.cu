@@ -58,6 +58,7 @@ static float *mel_d_mel = NULL;
 static float *mel_d_max = NULL;
 static float *mel_d_block_maxima = NULL;
 static int mel_d_block_maxima_count = 0;
+static bool mel_filters_uploaded = false;
 static bool mel_buffers_allocated = false;
 
 static void mel_allocate_buffers() {
@@ -86,6 +87,7 @@ extern "C" void mel_cleanup() {
     mel_d_max = NULL;
     mel_d_block_maxima = NULL;
     mel_d_block_maxima_count = 0;
+    mel_filters_uploaded = false;
     mel_buffers_allocated = false;
 }
 
@@ -235,10 +237,12 @@ void mel_spectrogram(const float *pcm, int num_samples,
     
     *out_frames = n_frames;
     
-    // Copy mel filters to device constant memory
-    // Input is [N_FFT_HALF, N_MELS] = [201, 128], we need [N_FFT_HALF * N_MELS]
-    CUDA_CHECK(cudaMemcpyToSymbol(d_mel_filters, mel_filters_transposed, 
-                                   N_FFT_HALF * N_MELS * sizeof(float)));
+    // Upload mel filters once (not per-call)
+    if (!mel_filters_uploaded) {
+        CUDA_CHECK(cudaMemcpyToSymbol(d_mel_filters, mel_filters_transposed, 
+                                       N_FFT_HALF * N_MELS * sizeof(float)));
+        mel_filters_uploaded = true;
+    }
     
     // Create cuFFT plan for R2C FFT
     cufftHandle plan;
