@@ -48,6 +48,48 @@
 // Device mel filters (passed from host)
 __device__ float d_mel_filters[N_MELS * N_FFT_HALF];
 
+// Persistent mel workspace buffers
+static float *mel_d_windowed = NULL;
+static cufftComplex *mel_d_stft = NULL;
+static float *mel_d_mel = NULL;
+static float *mel_d_max = NULL;
+static void *mel_d_cub_temp = NULL;
+static size_t mel_cub_temp_bytes = 0;
+static bool mel_buffers_allocated = false;
+
+static void mel_allocate_buffers() {
+    if (mel_buffers_allocated) return;
+
+    CUDA_CHECK(cudaMalloc(&mel_d_windowed, (size_t)N_FRAMES * N_FFT * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&mel_d_stft, (size_t)N_FRAMES * N_FFT_HALF * sizeof(cufftComplex)));
+    CUDA_CHECK(cudaMalloc(&mel_d_mel, (size_t)N_MELS * N_FRAMES * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&mel_d_max, sizeof(float)));
+
+    mel_d_cub_temp = NULL;
+    mel_cub_temp_bytes = 0;
+    cub::DeviceReduce::Max(mel_d_cub_temp, mel_cub_temp_bytes,
+                           mel_d_mel, mel_d_max, N_MELS * N_FRAMES);
+    CUDA_CHECK(cudaMalloc(&mel_d_cub_temp, mel_cub_temp_bytes));
+    mel_buffers_allocated = true;
+}
+
+extern "C" void mel_cleanup() {
+    if (!mel_buffers_allocated) return;
+
+    cudaFree(mel_d_windowed);
+    cudaFree(mel_d_stft);
+    cudaFree(mel_d_mel);
+    cudaFree(mel_d_max);
+    cudaFree(mel_d_cub_temp);
+    mel_d_windowed = NULL;
+    mel_d_stft = NULL;
+    mel_d_mel = NULL;
+    mel_d_max = NULL;
+    mel_d_cub_temp = NULL;
+    mel_cub_temp_bytes = 0;
+    mel_buffers_allocated = false;
+}
+
 /* ============================================================================
  * Windowing kernel: Apply Hann window to audio frames
  * ============================================================================ */
@@ -150,6 +192,8 @@ extern "C"
 void mel_spectrogram(const float *pcm, int num_samples,
                      const float *mel_filters_transposed,
                      __nv_bfloat16 *mel_out, int *out_frames) {
+    mel_allocate_buffers();
+
     // Calculate actual number of frames from input length
     // Standard STFT: n_frames = floor((num_samples - N_FFT) / HOP) + 1
     int n_frames = (num_samples >= N_FFT) ? (num_samples - N_FFT) / HOP + 1 : 1;
@@ -162,32 +206,6 @@ void mel_spectrogram(const float *pcm, int num_samples,
     CUDA_CHECK(cudaMemcpyToSymbol(d_mel_filters, mel_filters_transposed, 
                                    N_FFT_HALF * N_MELS * sizeof(float)));
     
-    // Allocate GPU memory
-    float *d_audio = NULL;
-    float *d_windowed = NULL;
-    cufftComplex *d_stft = NULL;
-    float *d_mel = NULL;
-    float *d_max = NULL;
-    void *d_temp_storage = NULL;
-    
-    int windowed_size = n_frames * N_FFT * sizeof(float);
-    int stft_size = n_frames * N_FFT_HALF * sizeof(cufftComplex);
-    int mel_size = N_MELS * n_frames * sizeof(float);
-    
-    CUDA_CHECK(cudaMalloc(&d_audio, (size_t)num_samples * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_windowed, windowed_size));
-    CUDA_CHECK(cudaMalloc(&d_stft, stft_size));
-    CUDA_CHECK(cudaMalloc(&d_mel, mel_size));
-    CUDA_CHECK(cudaMalloc(&d_max, sizeof(float)));
-    
-    // Copy audio to GPU — no memset needed, windowing kernel handles out-of-bounds
-    CUDA_CHECK(cudaMemcpy(d_audio, pcm, (size_t)num_samples * sizeof(float), cudaMemcpyDeviceToDevice));
-    
-    // CUB temp storage for max reduction
-    size_t temp_storage_bytes = 0;
-    cub::DeviceReduce::Max(d_temp_storage, temp_storage_bytes, d_mel, d_max, N_MELS * n_frames);
-    CUDA_CHECK(cudaMalloc(&d_temp_storage, temp_storage_bytes));
-    
     // Create cuFFT plan for R2C FFT
     cufftHandle plan;
     int n[] = {N_FFT};
@@ -196,42 +214,35 @@ void mel_spectrogram(const float *pcm, int num_samples,
     // ========== Kernel Pipeline ==========
     
     // 1. Windowing: apply Hann window to each frame
-    window_kernel<<<n_frames, N_FFT>>>(d_audio, d_windowed, num_samples, n_frames);
+    window_kernel<<<n_frames, N_FFT>>>(pcm, mel_d_windowed, num_samples, n_frames);
     CUDA_CHECK(cudaGetLastError());
     
     // 2. FFT: R2C transform
-    cufftExecR2C(plan, (cufftReal *)d_windowed, d_stft);
+    cufftExecR2C(plan, (cufftReal *)mel_d_windowed, mel_d_stft);
     CUDA_CHECK(cudaGetLastError());
     
     // 3. Mel filterbank: apply mel filters to STFT magnitude squared
-    mel_kernel<<<n_frames, N_MELS>>>(d_stft, d_mel, n_frames);
+    mel_kernel<<<n_frames, N_MELS>>>(mel_d_stft, mel_d_mel, n_frames);
     CUDA_CHECK(cudaGetLastError());
     
     // 4. Find global max for normalization
-    size_t temp_bytes = temp_storage_bytes;
-    cub::DeviceReduce::Max(d_temp_storage, temp_bytes, d_mel, d_max, N_MELS * n_frames);
+    size_t temp_bytes = mel_cub_temp_bytes;
+    cub::DeviceReduce::Max(mel_d_cub_temp, temp_bytes, mel_d_mel, mel_d_max, N_MELS * n_frames);
     CUDA_CHECK(cudaGetLastError());
     
     // 5. Normalize mel spectrogram
     dim3 norm_block(32, 8);
     dim3 norm_grid((n_frames + norm_block.x - 1) / norm_block.x, 
                    (N_MELS + norm_block.y - 1) / norm_block.y);
-    normalize_kernel<<<norm_grid, norm_block>>>(d_mel, d_max, n_frames);
+    normalize_kernel<<<norm_grid, norm_block>>>(mel_d_mel, mel_d_max, n_frames);
     CUDA_CHECK(cudaGetLastError());
     
     // 6. Convert float32 to bf16 and output
     dim3 conv_block(32, 8);
     dim3 conv_grid((n_frames + conv_block.x - 1) / conv_block.x,
                    (N_MELS + conv_block.y - 1) / conv_block.y);
-    float_to_bf16_kernel<<<conv_grid, conv_block>>>(mel_out, d_mel, n_frames);
+    float_to_bf16_kernel<<<conv_grid, conv_block>>>(mel_out, mel_d_mel, n_frames);
     CUDA_CHECK(cudaGetLastError());
-    
-    // ========== Cleanup ==========
-    CUDA_CHECK(cudaFree(d_audio));
-    CUDA_CHECK(cudaFree(d_windowed));
-    CUDA_CHECK(cudaFree(d_stft));
-    CUDA_CHECK(cudaFree(d_mel));
-    CUDA_CHECK(cudaFree(d_max));
-    CUDA_CHECK(cudaFree(d_temp_storage));
+
     cufftDestroy(plan);
 }

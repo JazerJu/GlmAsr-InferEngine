@@ -7,6 +7,7 @@
 extern void mel_spectrogram(const float *pcm, int num_samples,
                             const float *mel_filters_transposed,
                             uint16_t *mel_out, int *out_frames);
+extern void mel_cleanup(void);
 
 extern void fp4_dequant_to_bf16(uint16_t *out,
                                 const uint8_t *packed_w,
