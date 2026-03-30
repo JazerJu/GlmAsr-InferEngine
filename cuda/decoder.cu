@@ -34,6 +34,62 @@ static __nv_bfloat16 *d_dec_residual  = NULL; /* [max_seq, hidden_dim]        */
 static __nv_bfloat16 *d_dec_gate_buf  = NULL; /* [max_seq, ffn_dim]           */
 static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [max_seq, ffn_dim]           */
 static bool dec_buffers_allocated = false;
+static ScratchProfileStats decoder_scratch_stats = {};
+static size_t decoder_q_bytes = 0;
+static size_t decoder_kv_bytes = 0;
+static size_t decoder_qk_bytes = 0;
+static size_t decoder_kv_head_bytes = 0;
+static size_t decoder_attn_out_bytes = 0;
+static size_t decoder_hidden_bytes = 0;
+static size_t decoder_residual_bytes = 0;
+static size_t decoder_gate_bytes = 0;
+
+/* Persistent batched-decode scratch buffers (grow-only pool) */
+static __nv_bfloat16 *bd_hidden_batch   = NULL;
+static __nv_bfloat16 *bd_residual_batch  = NULL;
+static __nv_bfloat16 *bd_batched_query   = NULL;
+static __nv_bfloat16 *bd_batched_k       = NULL;
+static __nv_bfloat16 *bd_batched_v       = NULL;
+static __nv_bfloat16 *bd_batched_attn    = NULL;
+static __nv_bfloat16 *bd_gate_batch      = NULL;
+static __nv_bfloat16 *bd_up_batch        = NULL;
+static int64_t        *bd_slot_mapping   = NULL;
+static int            *bd_total_seq_lens = NULL;
+static int            *bd_block_tables   = NULL;
+static int bd_capacity = 0;            /* max num_seqs batched buffers can hold */
+static int bd_max_blocks_per_seq = 0;  /* max_blocks_per_seq when bd_block_tables was allocated */
+
+#define DECODER_SCALAR_CACHE_CAPACITY 1024
+typedef struct {
+    const void *device_ptr;
+    float value;
+} DecoderScalarCacheEntry;
+
+static DecoderScalarCacheEntry decoder_scalar_cache[DECODER_SCALAR_CACHE_CAPACITY];
+static int decoder_scalar_cache_len = 0;
+
+static void free_decoder_buffers();
+
+static void decoder_note_alloc(size_t bytes)
+{
+    decoder_scratch_stats.alloc_calls++;
+    decoder_scratch_stats.alloc_bytes += (uint64_t)bytes;
+    decoder_scratch_stats.current_bytes += (uint64_t)bytes;
+    if (decoder_scratch_stats.current_bytes > decoder_scratch_stats.peak_bytes) {
+        decoder_scratch_stats.peak_bytes = decoder_scratch_stats.current_bytes;
+    }
+}
+
+static void decoder_note_free(size_t bytes)
+{
+    decoder_scratch_stats.free_calls++;
+    decoder_scratch_stats.free_bytes += (uint64_t)bytes;
+    if (decoder_scratch_stats.current_bytes >= (uint64_t)bytes) {
+        decoder_scratch_stats.current_bytes -= (uint64_t)bytes;
+    } else {
+        decoder_scratch_stats.current_bytes = 0;
+    }
+}
 
 static bool prefer_nvfp4_cutlass()
 {
@@ -43,6 +99,37 @@ static bool prefer_nvfp4_cutlass()
         state = (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
     }
     return state == 1;
+}
+
+static void decoder_scalar_cache_reset(void)
+{
+    memset(decoder_scalar_cache, 0, sizeof(decoder_scalar_cache));
+    decoder_scalar_cache_len = 0;
+}
+
+static float decoder_scalar_read_cached(const Tensor *tensor, float fallback)
+{
+    float value;
+    const void *key;
+
+    if (tensor == NULL || tensor->data == NULL) {
+        return fallback;
+    }
+
+    key = tensor->data;
+    for (int i = 0; i < decoder_scalar_cache_len; i++) {
+        if (decoder_scalar_cache[i].device_ptr == key) {
+            return decoder_scalar_cache[i].value;
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpy(&value, tensor->data, sizeof(value), cudaMemcpyDeviceToHost));
+    if (decoder_scalar_cache_len < DECODER_SCALAR_CACHE_CAPACITY) {
+        decoder_scalar_cache[decoder_scalar_cache_len].device_ptr = key;
+        decoder_scalar_cache[decoder_scalar_cache_len].value = value;
+        decoder_scalar_cache_len++;
+    }
+    return value;
 }
 
 static int should_compare_nvfp4_once()
@@ -137,22 +224,217 @@ static void warn_nvfp4_cutlass_fallback()
 static void allocate_decoder_buffers(int max_seq, int hidden_dim, int ffn_dim,
                                      int q_heads, int kv_heads, int head_dim)
 {
-    if (dec_buffers_allocated) return;
+    size_t q_bytes;
+    size_t kv_bytes;
+    size_t qk_bytes;
+    size_t kv_head_bytes;
+    size_t attn_bytes;
+    size_t hidden_bytes;
+    size_t residual_bytes;
+    size_t gate_bytes;
+
     int kv_hidden = kv_heads * head_dim;
 
-    CUDA_CHECK(cudaMalloc(&d_dec_q_buf,      (size_t)q_heads * max_seq * head_dim * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_k_buf,      (size_t)max_seq * kv_hidden          * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_v_buf,      (size_t)max_seq * kv_hidden          * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_qk_buf,     (size_t)q_heads * max_seq * max_seq  * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_kv_buf,     (size_t)max_seq * head_dim           * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_attn_buf,   (size_t)q_heads * max_seq * head_dim * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_attn_out,   (size_t)max_seq * hidden_dim         * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_hidden_buf, (size_t)max_seq * ffn_dim            * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_residual,   (size_t)max_seq * hidden_dim         * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_gate_buf,   (size_t)max_seq * ffn_dim            * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_dec_up_buf,     (size_t)max_seq * ffn_dim            * sizeof(__nv_bfloat16)));
+    q_bytes = (size_t)q_heads * max_seq * head_dim * sizeof(__nv_bfloat16);
+    kv_bytes = (size_t)max_seq * kv_hidden * sizeof(__nv_bfloat16);
+    qk_bytes = (size_t)q_heads * max_seq * max_seq * sizeof(__nv_bfloat16);
+    kv_head_bytes = (size_t)max_seq * head_dim * sizeof(__nv_bfloat16);
+    attn_bytes = (size_t)max_seq * hidden_dim * sizeof(__nv_bfloat16);
+    hidden_bytes = (size_t)max_seq * ffn_dim * sizeof(__nv_bfloat16);
+    residual_bytes = (size_t)max_seq * hidden_dim * sizeof(__nv_bfloat16);
+    gate_bytes = (size_t)max_seq * ffn_dim * sizeof(__nv_bfloat16);
+
+    if (dec_buffers_allocated &&
+        decoder_q_bytes >= q_bytes &&
+        decoder_kv_bytes >= kv_bytes &&
+        decoder_qk_bytes >= qk_bytes &&
+        decoder_kv_head_bytes >= kv_head_bytes &&
+        decoder_attn_out_bytes >= attn_bytes &&
+        decoder_hidden_bytes >= hidden_bytes &&
+        decoder_residual_bytes >= residual_bytes &&
+        decoder_gate_bytes >= gate_bytes) {
+        return;
+    }
+
+    if (dec_buffers_allocated) {
+        free_decoder_buffers();
+    }
+
+    decoder_q_bytes = q_bytes;
+    decoder_kv_bytes = kv_bytes;
+    decoder_qk_bytes = qk_bytes;
+    decoder_kv_head_bytes = kv_head_bytes;
+    decoder_attn_out_bytes = attn_bytes;
+    decoder_hidden_bytes = hidden_bytes;
+    decoder_residual_bytes = residual_bytes;
+    decoder_gate_bytes = gate_bytes;
+
+    CUDA_CHECK(cudaMalloc(&d_dec_q_buf, q_bytes));
+    decoder_note_alloc(q_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_k_buf, kv_bytes));
+    decoder_note_alloc(kv_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_v_buf, kv_bytes));
+    decoder_note_alloc(kv_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_qk_buf, qk_bytes));
+    decoder_note_alloc(qk_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_kv_buf, kv_head_bytes));
+    decoder_note_alloc(kv_head_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_attn_buf, q_bytes));
+    decoder_note_alloc(q_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_attn_out, attn_bytes));
+    decoder_note_alloc(attn_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_hidden_buf, hidden_bytes));
+    decoder_note_alloc(hidden_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_residual, residual_bytes));
+    decoder_note_alloc(residual_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_gate_buf, gate_bytes));
+    decoder_note_alloc(gate_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_up_buf, gate_bytes));
+    decoder_note_alloc(gate_bytes);
 
     dec_buffers_allocated = true;
+}
+
+static void free_decoder_buffers()
+{
+    size_t q_bytes;
+    size_t kv_bytes;
+    size_t qk_bytes;
+    size_t kv_head_bytes;
+    size_t attn_bytes;
+    size_t hidden_bytes;
+    size_t residual_bytes;
+    size_t gate_bytes;
+
+    if (!dec_buffers_allocated) return;
+
+    q_bytes = decoder_q_bytes;
+    kv_bytes = decoder_kv_bytes;
+    qk_bytes = decoder_qk_bytes;
+    kv_head_bytes = decoder_kv_head_bytes;
+    attn_bytes = decoder_attn_out_bytes;
+    hidden_bytes = decoder_hidden_bytes;
+    residual_bytes = decoder_residual_bytes;
+    gate_bytes = decoder_gate_bytes;
+
+    cudaFree(d_dec_q_buf);      d_dec_q_buf = NULL;
+    decoder_note_free(q_bytes);
+    cudaFree(d_dec_k_buf);      d_dec_k_buf = NULL;
+    decoder_note_free(kv_bytes);
+    cudaFree(d_dec_v_buf);      d_dec_v_buf = NULL;
+    decoder_note_free(kv_bytes);
+    cudaFree(d_dec_qk_buf);     d_dec_qk_buf = NULL;
+    decoder_note_free(qk_bytes);
+    cudaFree(d_dec_kv_buf);     d_dec_kv_buf = NULL;
+    decoder_note_free(kv_head_bytes);
+    cudaFree(d_dec_attn_buf);   d_dec_attn_buf = NULL;
+    decoder_note_free(q_bytes);
+    cudaFree(d_dec_attn_out);   d_dec_attn_out = NULL;
+    decoder_note_free(attn_bytes);
+    cudaFree(d_dec_hidden_buf); d_dec_hidden_buf = NULL;
+    decoder_note_free(hidden_bytes);
+    cudaFree(d_dec_residual);   d_dec_residual = NULL;
+    decoder_note_free(residual_bytes);
+    cudaFree(d_dec_gate_buf);   d_dec_gate_buf = NULL;
+    decoder_note_free(gate_bytes);
+    cudaFree(d_dec_up_buf);     d_dec_up_buf = NULL;
+    decoder_note_free(gate_bytes);
+
+    decoder_q_bytes = 0;
+    decoder_kv_bytes = 0;
+    decoder_qk_bytes = 0;
+    decoder_kv_head_bytes = 0;
+    decoder_attn_out_bytes = 0;
+    decoder_hidden_bytes = 0;
+    decoder_residual_bytes = 0;
+    decoder_gate_bytes = 0;
+
+    dec_buffers_allocated = false;
+}
+
+/* ---- persistent batched-decode buffer management ---- */
+
+static void ensure_batched_buffers(int num_seqs, int max_blocks_per_seq,
+                                    int hidden_dim, int ffn_dim, int kv_hidden) {
+    if (bd_capacity >= num_seqs && bd_max_blocks_per_seq >= max_blocks_per_seq) {
+        return;
+    }
+
+    if (bd_hidden_batch)    { CUDA_CHECK(cudaFree(bd_hidden_batch));    bd_hidden_batch = NULL; }
+    if (bd_residual_batch)  { CUDA_CHECK(cudaFree(bd_residual_batch));  bd_residual_batch = NULL; }
+    if (bd_batched_query)   { CUDA_CHECK(cudaFree(bd_batched_query));   bd_batched_query = NULL; }
+    if (bd_batched_k)       { CUDA_CHECK(cudaFree(bd_batched_k));       bd_batched_k = NULL; }
+    if (bd_batched_v)       { CUDA_CHECK(cudaFree(bd_batched_v));       bd_batched_v = NULL; }
+    if (bd_batched_attn)    { CUDA_CHECK(cudaFree(bd_batched_attn));    bd_batched_attn = NULL; }
+    if (bd_gate_batch)      { CUDA_CHECK(cudaFree(bd_gate_batch));      bd_gate_batch = NULL; }
+    if (bd_up_batch)        { CUDA_CHECK(cudaFree(bd_up_batch));        bd_up_batch = NULL; }
+    if (bd_slot_mapping)    { CUDA_CHECK(cudaFree(bd_slot_mapping));    bd_slot_mapping = NULL; }
+    if (bd_total_seq_lens)  { CUDA_CHECK(cudaFree(bd_total_seq_lens));  bd_total_seq_lens = NULL; }
+    if (bd_block_tables)    { CUDA_CHECK(cudaFree(bd_block_tables));    bd_block_tables = NULL; }
+
+    bd_capacity = num_seqs;
+    bd_max_blocks_per_seq = max_blocks_per_seq;
+
+    size_t h_bytes = (size_t)num_seqs * hidden_dim * sizeof(__nv_bfloat16);
+    size_t f_bytes = (size_t)num_seqs * ffn_dim * sizeof(__nv_bfloat16);
+    size_t k_bytes = (size_t)num_seqs * kv_hidden * sizeof(__nv_bfloat16);
+    size_t bt_bytes = (size_t)num_seqs * max_blocks_per_seq * sizeof(int);
+
+    CUDA_CHECK(cudaMalloc(&bd_hidden_batch,   h_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_residual_batch, h_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_batched_query,  h_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_batched_k,      k_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_batched_v,      k_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_batched_attn,   h_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_gate_batch,     f_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_up_batch,       f_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_slot_mapping,   (size_t)num_seqs * sizeof(int64_t)));
+    CUDA_CHECK(cudaMalloc(&bd_total_seq_lens, (size_t)num_seqs * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&bd_block_tables,   bt_bytes));
+
+    decoder_note_alloc(h_bytes * 3 + f_bytes * 2 + k_bytes * 2 +
+                       (size_t)num_seqs * (sizeof(int64_t) + sizeof(int)) + bt_bytes);
+}
+
+static void free_batched_buffers(void) {
+    if (bd_hidden_batch)    { CUDA_CHECK(cudaFree(bd_hidden_batch));    bd_hidden_batch = NULL; }
+    if (bd_residual_batch)  { CUDA_CHECK(cudaFree(bd_residual_batch));  bd_residual_batch = NULL; }
+    if (bd_batched_query)   { CUDA_CHECK(cudaFree(bd_batched_query));   bd_batched_query = NULL; }
+    if (bd_batched_k)       { CUDA_CHECK(cudaFree(bd_batched_k));       bd_batched_k = NULL; }
+    if (bd_batched_v)       { CUDA_CHECK(cudaFree(bd_batched_v));       bd_batched_v = NULL; }
+    if (bd_batched_attn)    { CUDA_CHECK(cudaFree(bd_batched_attn));    bd_batched_attn = NULL; }
+    if (bd_gate_batch)      { CUDA_CHECK(cudaFree(bd_gate_batch));      bd_gate_batch = NULL; }
+    if (bd_up_batch)        { CUDA_CHECK(cudaFree(bd_up_batch));        bd_up_batch = NULL; }
+    if (bd_slot_mapping)    { CUDA_CHECK(cudaFree(bd_slot_mapping));    bd_slot_mapping = NULL; }
+    if (bd_total_seq_lens)  { CUDA_CHECK(cudaFree(bd_total_seq_lens));  bd_total_seq_lens = NULL; }
+    if (bd_block_tables)    { CUDA_CHECK(cudaFree(bd_block_tables));    bd_block_tables = NULL; }
+    bd_capacity = 0;
+    bd_max_blocks_per_seq = 0;
+}
+
+extern "C" void decoder_cleanup(void)
+{
+    free_decoder_buffers();
+}
+
+extern "C" void decoder_cleanup_all(void)
+{
+    free_decoder_buffers();
+    free_batched_buffers();
+    decoder_scalar_cache_reset();
+}
+
+extern "C" void decoder_scratch_profile_reset(void)
+{
+    memset(&decoder_scratch_stats, 0, sizeof(decoder_scratch_stats));
+}
+
+extern "C" void decoder_scratch_profile_get(ScratchProfileStats *out_stats)
+{
+    if (out_stats == NULL) {
+        return;
+    }
+    *out_stats = decoder_scratch_stats;
 }
 
 /* ---- helper kernels ---- */
@@ -348,17 +630,8 @@ static void fp4_proj(
     const Tensor *tin  = wget_opt(ws, in_name);
     const Tensor *tpre = wget_opt(ws, pre_name);
 
-    float input_scale = 1.0f;
-    float global_scale = 1.0f;
-    if (tin) {
-        CUDA_CHECK(cudaMemcpy(&input_scale, tin->data, sizeof(float),
-                              cudaMemcpyDeviceToHost));
-    }
-    if (tws2) {
-        /* weight_scale_2 is a single float on device — copy to host */
-        CUDA_CHECK(cudaMemcpy(&global_scale, tws2->data, sizeof(float),
-                              cudaMemcpyDeviceToHost));
-    }
+    float input_scale = decoder_scalar_read_cached(tin, 1.0f);
+    float global_scale = decoder_scalar_read_cached(tws2, 1.0f);
 
     if (use_native_nvfp4 && prefer_nvfp4_cutlass()) {
         compare_nvfp4_once(handle, out, dequant_buf, x,
@@ -424,7 +697,7 @@ void decoder_prefill(
     int ffn_dim     = cfg->dec_ffn;       /* 6144 */
     int kv_hidden   = num_kv_heads * head_dim; /* 512 */
 
-    allocate_decoder_buffers(kv->max_seq, hidden_dim, ffn_dim,
+    allocate_decoder_buffers(seq_len, hidden_dim, ffn_dim,
                              num_heads, num_kv_heads, head_dim);
 
     kv->seq_len = seq_len;
@@ -769,6 +1042,7 @@ void decoder_decode_step_paged(
 
     CUDA_CHECK(cudaMemcpy(&cached_len, d_seq_lens + seq_idx, sizeof(int), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMalloc(&d_slot_mapping, sizeof(int64_t)));
+    decoder_note_alloc(sizeof(int64_t));
     build_slot_mapping(bt->h_table, bt->num_blocks, cached_len, 1,
                        pool->block_size, h_slot_mapping, d_slot_mapping);
 
@@ -883,6 +1157,7 @@ void decoder_decode_step_paged(
     cached_len += 1;
     CUDA_CHECK(cudaMemcpy(d_seq_lens + seq_idx, &cached_len, sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaFree(d_slot_mapping));
+    decoder_note_free(sizeof(int64_t));
 }
 
 void decoder_decode_step_batched(
@@ -906,22 +1181,8 @@ void decoder_decode_step_batched(
     int ffn_dim      = cfg->dec_ffn;
     int kv_hidden    = num_kv_heads * head_dim;
     size_t hidden_bytes;
-    size_t ffn_bytes;
-    size_t kv_bytes;
-    size_t block_table_bytes;
-    __nv_bfloat16 *d_hidden_batch = NULL;
-    __nv_bfloat16 *d_residual_batch = NULL;
-    __nv_bfloat16 *d_batched_query = NULL;
-    __nv_bfloat16 *d_batched_k = NULL;
-    __nv_bfloat16 *d_batched_v = NULL;
-    __nv_bfloat16 *d_batched_attn = NULL;
-    __nv_bfloat16 *d_gate_batch = NULL;
-    __nv_bfloat16 *d_up_batch = NULL;
     int64_t *h_slot_mapping = NULL;
-    int64_t *d_slot_mapping = NULL;
     int *h_total_seq_lens = NULL;
-    int *d_total_seq_lens = NULL;
-    int *d_batched_block_tables = NULL;
     char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     if (num_seqs <= 0) {
@@ -935,33 +1196,20 @@ void decoder_decode_step_batched(
     CHECK(h_seq_lens != NULL, "decoder_decode_step_batched: h_seq_lens is NULL");
 
     hidden_bytes = (size_t)num_seqs * hidden_dim * sizeof(__nv_bfloat16);
-    ffn_bytes = (size_t)num_seqs * ffn_dim * sizeof(__nv_bfloat16);
-    kv_bytes = (size_t)num_seqs * kv_hidden * sizeof(__nv_bfloat16);
-    block_table_bytes = (size_t)num_seqs * pool->max_blocks_per_seq * sizeof(int);
 
     h_slot_mapping = (int64_t *)malloc((size_t)num_seqs * sizeof(int64_t));
     h_total_seq_lens = (int *)malloc((size_t)num_seqs * sizeof(int));
     CHECK(h_slot_mapping != NULL, "decoder_decode_step_batched: failed to allocate host slot mapping");
     CHECK(h_total_seq_lens != NULL, "decoder_decode_step_batched: failed to allocate host seq lens");
 
-    CUDA_CHECK(cudaMalloc(&d_hidden_batch, hidden_bytes));
-    CUDA_CHECK(cudaMalloc(&d_residual_batch, hidden_bytes));
-    CUDA_CHECK(cudaMalloc(&d_batched_query, hidden_bytes));
-    CUDA_CHECK(cudaMalloc(&d_batched_k, kv_bytes));
-    CUDA_CHECK(cudaMalloc(&d_batched_v, kv_bytes));
-    CUDA_CHECK(cudaMalloc(&d_batched_attn, hidden_bytes));
-    CUDA_CHECK(cudaMalloc(&d_gate_batch, ffn_bytes));
-    CUDA_CHECK(cudaMalloc(&d_up_batch, ffn_bytes));
-    CUDA_CHECK(cudaMalloc(&d_slot_mapping, (size_t)num_seqs * sizeof(int64_t)));
-    CUDA_CHECK(cudaMalloc(&d_total_seq_lens, (size_t)num_seqs * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_batched_block_tables, block_table_bytes));
+    /* Ensure persistent batched decode buffers are large enough */
+    ensure_batched_buffers(num_seqs, pool->max_blocks_per_seq,
+                           hidden_dim, ffn_dim, kv_hidden);
 
     for (int seq = 0; seq < num_seqs; seq++) {
         int cached_len = h_seq_lens[seq];
         int logical_block;
         int table_row;
-        const int *src_block_table;
-        int *dst_block_table;
 
         CHECK(query_ptrs[seq] != NULL, "decoder_decode_step_batched: query_ptrs[%d] is NULL", seq);
         CHECK(bts[seq].h_table != NULL, "decoder_decode_step_batched: bts[%d].h_table is NULL", seq);
@@ -976,7 +1224,7 @@ void decoder_decode_step_batched(
                               (int64_t)(cached_len % pool->block_size);
         h_total_seq_lens[seq] = cached_len + 1;
 
-        CUDA_CHECK(cudaMemcpy(d_hidden_batch + (size_t)seq * hidden_dim,
+        CUDA_CHECK(cudaMemcpy(bd_hidden_batch + (size_t)seq * hidden_dim,
                               query_ptrs[seq],
                               (size_t)hidden_dim * sizeof(__nv_bfloat16),
                               cudaMemcpyDeviceToDevice));
@@ -985,15 +1233,23 @@ void decoder_decode_step_batched(
         CHECK(table_row >= 0 && table_row < pool->max_seqs,
               "decoder_decode_step_batched: invalid seq index %d for batch row %d",
               table_row, seq);
-        src_block_table = pool->d_block_tables + (size_t)table_row * pool->max_blocks_per_seq;
-        dst_block_table = d_batched_block_tables + (size_t)seq * pool->max_blocks_per_seq;
-        CUDA_CHECK(cudaMemcpy(dst_block_table, src_block_table, block_table_bytes / (size_t)num_seqs,
-                              cudaMemcpyDeviceToDevice));
     }
 
-    CUDA_CHECK(cudaMemcpy(d_slot_mapping, h_slot_mapping,
+    /* Copy block tables from pool to batched buffer */
+    {
+        size_t per_seq_bt = (size_t)pool->max_blocks_per_seq * sizeof(int);
+        for (int seq = 0; seq < num_seqs; seq++) {
+            int table_row = seq_indices ? seq_indices[seq] : bts[seq].seq_idx;
+            const int *src_block_table = pool->d_block_tables + (size_t)table_row * pool->max_blocks_per_seq;
+            int *dst_block_table = bd_block_tables + (size_t)seq * pool->max_blocks_per_seq;
+            CUDA_CHECK(cudaMemcpy(dst_block_table, src_block_table, per_seq_bt,
+                                  cudaMemcpyDeviceToDevice));
+        }
+    }
+
+    CUDA_CHECK(cudaMemcpy(bd_slot_mapping, h_slot_mapping,
                           (size_t)num_seqs * sizeof(int64_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_total_seq_lens, h_total_seq_lens,
+    CUDA_CHECK(cudaMemcpy(bd_total_seq_lens, h_total_seq_lens,
                           (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
 
     for (int layer = 0; layer < num_layers; layer++) {
@@ -1001,22 +1257,22 @@ void decoder_decode_step_batched(
         __nv_bfloat16 *v_base = NULL;
         const Tensor *tw;
 
-        CUDA_CHECK(cudaMemcpy(d_residual_batch, d_hidden_batch,
+        CUDA_CHECK(cudaMemcpy(bd_residual_batch, bd_hidden_batch,
                               hidden_bytes, cudaMemcpyDeviceToDevice));
 
         snprintf(w, sizeof(w), "language_model.model.layers.%d.input_layernorm.weight", layer);
         tw = wget(ws, w);
-        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
+        rmsnorm(bd_hidden_batch, bd_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_batched_query, dequant_buf, d_hidden_batch, ws,
+        fp4_proj(handle, bd_batched_query, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
         for (int seq = 0; seq < num_seqs; seq++) {
-            rope_decoder(d_batched_query + (size_t)seq * hidden_dim, NULL,
+            rope_decoder(bd_batched_query + (size_t)seq * hidden_dim, NULL,
                          h_seq_lens[seq], 1, num_heads, 0, head_dim);
         }
 
@@ -1025,10 +1281,10 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_batched_k, dequant_buf, d_hidden_batch, ws,
+        fp4_proj(handle, bd_batched_k, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
         for (int seq = 0; seq < num_seqs; seq++) {
-            rope_decoder(NULL, d_batched_k + (size_t)seq * kv_hidden,
+            rope_decoder(NULL, bd_batched_k + (size_t)seq * kv_hidden,
                          h_seq_lens[seq], 1, 0, num_kv_heads, head_dim);
         }
 
@@ -1037,20 +1293,20 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_batched_v, dequant_buf, d_hidden_batch, ws,
+        fp4_proj(handle, bd_batched_v, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
 
         get_paged_layer_cache(pool, layer, &k_base, &v_base);
         reshape_and_cache((uint16_t *)k_base, (uint16_t *)v_base,
-                          (const uint16_t *)d_batched_k, (const uint16_t *)d_batched_v,
-                          d_slot_mapping, num_seqs, num_kv_heads, head_dim, pool->block_size);
+                          (const uint16_t *)bd_batched_k, (const uint16_t *)bd_batched_v,
+                          bd_slot_mapping, num_seqs, num_kv_heads, head_dim, pool->block_size);
 
-        paged_decode_attention((uint16_t *)d_batched_attn,
-                               (const uint16_t *)d_batched_query,
+        paged_decode_attention((uint16_t *)bd_batched_attn,
+                               (const uint16_t *)bd_batched_query,
                                (const uint16_t *)k_base,
                                (const uint16_t *)v_base,
-                               d_batched_block_tables,
-                               d_total_seq_lens,
+                               bd_block_tables,
+                               bd_total_seq_lens,
                                num_seqs, num_heads,
                                num_kv_heads, head_dim,
                                pool->block_size, pool->max_blocks_per_seq);
@@ -1060,24 +1316,24 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_hidden_batch, dequant_buf, d_batched_attn, ws,
+        fp4_proj(handle, bd_hidden_batch, dequant_buf, bd_batched_attn, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
 
-        residual_add(d_hidden_batch, d_hidden_batch, d_residual_batch, num_seqs * hidden_dim);
+        residual_add(bd_hidden_batch, bd_hidden_batch, bd_residual_batch, num_seqs * hidden_dim);
 
-        CUDA_CHECK(cudaMemcpy(d_residual_batch, d_hidden_batch,
+        CUDA_CHECK(cudaMemcpy(bd_residual_batch, bd_hidden_batch,
                               hidden_bytes, cudaMemcpyDeviceToDevice));
 
         snprintf(w, sizeof(w), "language_model.model.layers.%d.post_attention_layernorm.weight", layer);
         tw = wget(ws, w);
-        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
+        rmsnorm(bd_hidden_batch, bd_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_gate_batch, dequant_buf, d_hidden_batch, ws,
+        fp4_proj(handle, bd_gate_batch, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight", layer);
@@ -1085,30 +1341,30 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_up_batch, dequant_buf, d_hidden_batch, ws,
+        fp4_proj(handle, bd_up_batch, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
 
-        silu_elementwise_mul(d_gate_batch, d_up_batch, num_seqs * ffn_dim);
+        silu_elementwise_mul(bd_gate_batch, bd_up_batch, num_seqs * ffn_dim);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_hidden_batch, dequant_buf, d_gate_batch, ws,
+        fp4_proj(handle, bd_hidden_batch, dequant_buf, bd_gate_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, ffn_dim, true);
 
-        residual_add(d_hidden_batch, d_hidden_batch, d_residual_batch, num_seqs * hidden_dim);
+        residual_add(bd_hidden_batch, bd_hidden_batch, bd_residual_batch, num_seqs * hidden_dim);
     }
 
     {
         const Tensor *t_norm = wget(ws, "language_model.model.norm.weight");
-        rmsnorm(d_hidden_batch, d_hidden_batch, (__nv_bfloat16 *)t_norm->data, 1e-5f, num_seqs, hidden_dim);
+        rmsnorm(bd_hidden_batch, bd_hidden_batch, (__nv_bfloat16 *)t_norm->data, 1e-5f, num_seqs, hidden_dim);
     }
 
     for (int seq = 0; seq < num_seqs; seq++) {
         CUDA_CHECK(cudaMemcpy(query_ptrs[seq],
-                              d_hidden_batch + (size_t)seq * hidden_dim,
+                              bd_hidden_batch + (size_t)seq * hidden_dim,
                               (size_t)hidden_dim * sizeof(__nv_bfloat16),
                               cudaMemcpyDeviceToDevice));
         h_seq_lens[seq] = h_total_seq_lens[seq];
@@ -1116,19 +1372,9 @@ void decoder_decode_step_batched(
     CUDA_CHECK(cudaMemcpy(d_seq_lens, h_total_seq_lens,
                           (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK(cudaFree(d_hidden_batch));
-    CUDA_CHECK(cudaFree(d_residual_batch));
-    CUDA_CHECK(cudaFree(d_batched_query));
-    CUDA_CHECK(cudaFree(d_batched_k));
-    CUDA_CHECK(cudaFree(d_batched_v));
-    CUDA_CHECK(cudaFree(d_batched_attn));
-    CUDA_CHECK(cudaFree(d_gate_batch));
-    CUDA_CHECK(cudaFree(d_up_batch));
-    CUDA_CHECK(cudaFree(d_slot_mapping));
-    CUDA_CHECK(cudaFree(d_total_seq_lens));
-    CUDA_CHECK(cudaFree(d_batched_block_tables));
+    /* No GPU free — buffers are persistent, reused across decode steps */
     free(h_slot_mapping);
     free(h_total_seq_lens);
 }
 
-}
+} /* extern "C" */
