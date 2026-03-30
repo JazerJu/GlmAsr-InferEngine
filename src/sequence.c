@@ -3,16 +3,45 @@
 #include <stdlib.h>
 #include <string.h>
 
-void seq_init(Sequence *s, int seq_id, int max_new_tokens) {
+void seq_init(Sequence *s, int seq_id, int slot_idx, int max_new_tokens) {
     if (s == NULL) {
         return;
     }
 
     memset(s, 0, sizeof(*s));
     s->seq_id = seq_id;
+    s->slot_idx = slot_idx;
+    s->seq_idx = slot_idx;
     s->max_new_tokens = max_new_tokens;
     s->status = SEQ_WAITING;
     s->eos_reason = 0;
+}
+
+int seq_set_audio(Sequence *s, const float *pcm, int num_samples,
+                  int estimated_audio_tokens, int estimated_prompt_tokens,
+                  int estimated_total_tokens, int estimated_total_blocks) {
+    size_t pcm_bytes;
+
+    if (s == NULL || pcm == NULL || num_samples <= 0) {
+        return -1;
+    }
+
+    free(s->pcm);
+    s->pcm = NULL;
+
+    pcm_bytes = (size_t) num_samples * sizeof(float);
+    s->pcm = (float *) malloc(pcm_bytes);
+    if (s->pcm == NULL) {
+        return -1;
+    }
+
+    memcpy(s->pcm, pcm, pcm_bytes);
+    s->num_samples = num_samples;
+    s->estimated_audio_tokens = estimated_audio_tokens;
+    s->estimated_prompt_tokens = estimated_prompt_tokens;
+    s->estimated_total_tokens = estimated_total_tokens;
+    s->estimated_total_blocks = estimated_total_blocks;
+    return 0;
 }
 
 void seq_set_prompt(Sequence *s, const int *token_ids, int num_prompt,
@@ -46,6 +75,7 @@ void seq_free(Sequence *s) {
     free(s->prompt_token_ids);
     free(s->generated_ids);
     free(s->output_text);
+    free(s->pcm);
     free(s->bt.h_table);
 
     memset(s, 0, sizeof(*s));

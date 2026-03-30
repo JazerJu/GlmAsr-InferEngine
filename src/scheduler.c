@@ -142,6 +142,7 @@ void scheduler_init(Scheduler *sch, KVPool *pool,
     sch->max_seqs = max_seqs;
     sch->max_batched_tokens = max_batched_tokens;
     sch->block_size = (pool != NULL) ? pool->block_size : 0;
+    sch->estimated_blocks_in_use = 0;
 }
 
 void scheduler_free(Scheduler *sch) {
@@ -163,6 +164,9 @@ void scheduler_add(Scheduler *sch, Sequence *seq) {
 
     seq->status = SEQ_WAITING;
     seq->seq_idx = g_next_seq_idx++;
+    if (seq->estimated_total_blocks > 0) {
+        sch->estimated_blocks_in_use += seq->estimated_total_blocks;
+    }
     sch->waiting[sch->waiting_len++] = seq;
 }
 
@@ -170,6 +174,7 @@ void scheduler_reset(Scheduler *sch) {
     if (!sch) return;
     sch->waiting_len = 0;
     sch->running_len = 0;
+    sch->estimated_blocks_in_use = 0;
     g_next_seq_idx = 0;
 }
 
@@ -353,6 +358,17 @@ void scheduler_postprocess(Scheduler *sch, ScheduleResult *result) {
             seq->total_seq_len++;
             seq->n_generated++;
         }
+    }
+}
+
+void scheduler_release(Scheduler *sch, Sequence *seq) {
+    if (sch == NULL || seq == NULL) {
+        return;
+    }
+
+    sch->estimated_blocks_in_use -= seq->estimated_total_blocks;
+    if (sch->estimated_blocks_in_use < 0) {
+        sch->estimated_blocks_in_use = 0;
     }
 }
 

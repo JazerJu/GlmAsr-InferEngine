@@ -94,6 +94,15 @@ typedef struct {
     int      count;
 } WeightStore;
 
+typedef struct {
+    uint64_t alloc_calls;
+    uint64_t free_calls;
+    uint64_t alloc_bytes;
+    uint64_t free_bytes;
+    uint64_t current_bytes;
+    uint64_t peak_bytes;
+} ScratchProfileStats;
+
 /* Lookup weight by name. Returns NULL if not found. */
 static inline Tensor *ws_get(WeightStore *ws, const char *name) {
     for (int i = 0; i < ws->count; i++) {

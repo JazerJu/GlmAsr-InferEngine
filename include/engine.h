@@ -1,9 +1,13 @@
 #ifndef GLMASR_ENGINE_H
 #define GLMASR_ENGINE_H
 
+#include <stdint.h>
+
 #include "model.h"
 #include "scheduler.h"
 #include "tokenizer.h"
+
+#define GLMASR_PROFILE_BATCH_HIST_BINS 257
 
 typedef struct {
     int   seq_id;
@@ -11,13 +15,46 @@ typedef struct {
 } EngineResult;
 
 typedef struct {
+    int      enabled;
+    int      waiting_peak;
+    int      running_peak;
+    int      free_blocks_low_water;
+    uint64_t admission_calls;
+    uint64_t admission_ns_total;
+    uint64_t admission_ns_max;
+    uint64_t step_calls;
+    uint64_t step_ns_total;
+    uint64_t step_ns_max;
+    uint64_t prefill_batches;
+    uint64_t prefill_seqs;
+    uint64_t prefill_ns_total;
+    uint64_t prefill_ns_max;
+    uint64_t decode_batches;
+    uint64_t decode_tokens;
+    uint64_t decode_ns_total;
+    uint64_t decode_ns_max;
+    uint64_t prefill_batch_hist[GLMASR_PROFILE_BATCH_HIST_BINS];
+    uint64_t decode_batch_hist[GLMASR_PROFILE_BATCH_HIST_BINS];
+    uint64_t audio_embed_alloc_calls;
+    uint64_t audio_embed_free_calls;
+    uint64_t audio_embed_alloc_bytes;
+    uint64_t audio_embed_free_bytes;
+    uint64_t audio_embed_live_bytes;
+    uint64_t audio_embed_peak_live_bytes;
+} EngineProfile;
+
+typedef struct {
     Model      *model;
     Tokenizer  *tok;
     Tensor      mel_filters;   /* [201, 128] bf16 on GPU, transposed for coalesced access */
     Scheduler   scheduler;
     Sequence   *sequences;
+    EngineResult *pending_results;
     int         max_seqs;
-    int         next_seq_id;
+    int         next_request_id;
+    int        *free_slots;
+    int         free_slot_count;
+    int         pending_result_count;
     int         sequences_ready;
     int         sequences_done;
 
@@ -36,6 +73,7 @@ typedef struct {
     bf16_t *ws_d_embed;
     int    *ws_d_single_id;
     int    *ws_d_sr_seq_lens;
+    EngineProfile profile;
 } Engine;
 
 int   engine_init(Engine *eng, const char *model_dir);
@@ -43,6 +81,8 @@ void  engine_free(Engine *eng);
 void  engine_reset_batch(Engine *eng);
 int   engine_submit(Engine *eng, const float *pcm, int num_samples);
 int   engine_step(Engine *eng, EngineResult *results, int *n_results, int max_results);
+void  engine_profile_report_run(Engine *eng, const char *scope);
+void  engine_profile_reset_run(Engine *eng);
 
 /*
  * Full pipeline: audio PCM float32 → transcribed text.

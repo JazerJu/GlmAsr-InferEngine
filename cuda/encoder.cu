@@ -26,8 +26,41 @@ static __nv_bfloat16 *d_residual = NULL;
 static float *d_softmax_max = NULL;
 static float *d_softmax_sum = NULL;
 static bool buffers_allocated = false;
+static ScratchProfileStats encoder_scratch_stats = {};
+static size_t encoder_qkv_bytes = 0;
+static size_t encoder_attn_matrix_bytes = 0;
+static size_t encoder_attn_out_bytes = 0;
+static size_t encoder_hidden_ffn_bytes = 0;
+static size_t encoder_residual_bytes = 0;
+static size_t encoder_softmax_bytes = 0;
+
+static void encoder_note_alloc(size_t bytes) {
+    encoder_scratch_stats.alloc_calls++;
+    encoder_scratch_stats.alloc_bytes += (uint64_t)bytes;
+    encoder_scratch_stats.current_bytes += (uint64_t)bytes;
+    if (encoder_scratch_stats.current_bytes > encoder_scratch_stats.peak_bytes) {
+        encoder_scratch_stats.peak_bytes = encoder_scratch_stats.current_bytes;
+    }
+}
+
+static void encoder_note_free(size_t bytes) {
+    encoder_scratch_stats.free_calls++;
+    encoder_scratch_stats.free_bytes += (uint64_t)bytes;
+    if (encoder_scratch_stats.current_bytes >= (uint64_t)bytes) {
+        encoder_scratch_stats.current_bytes -= (uint64_t)bytes;
+    } else {
+        encoder_scratch_stats.current_bytes = 0;
+    }
+}
 
 static void allocate_encoder_buffers(int max_seq) {
+    size_t qkv_bytes;
+    size_t attn_matrix_bytes;
+    size_t attn_out_bytes;
+    size_t hidden_ffn_bytes;
+    size_t residual_bytes;
+    size_t softmax_bytes;
+
     if (buffers_allocated) return;
 
     int enc_hidden = 1280;
@@ -35,25 +68,50 @@ static void allocate_encoder_buffers(int max_seq) {
     int enc_head_dim = 64;
     int enc_ffn = 5120;
 
+    (void) enc_head_dim;
+
+    qkv_bytes = (size_t)max_seq * enc_hidden * sizeof(__nv_bfloat16);
+    attn_matrix_bytes = (size_t)enc_heads * max_seq * max_seq * sizeof(__nv_bfloat16);
+    attn_out_bytes = (size_t)max_seq * enc_hidden * sizeof(__nv_bfloat16);
+    hidden_ffn_bytes = (size_t)max_seq * enc_ffn * sizeof(__nv_bfloat16);
+    residual_bytes = (size_t)max_seq * enc_hidden * sizeof(__nv_bfloat16);
+    softmax_bytes = (size_t)max_seq * enc_heads * sizeof(float);
+    encoder_qkv_bytes = qkv_bytes;
+    encoder_attn_matrix_bytes = attn_matrix_bytes;
+    encoder_attn_out_bytes = attn_out_bytes;
+    encoder_hidden_ffn_bytes = hidden_ffn_bytes;
+    encoder_residual_bytes = residual_bytes;
+    encoder_softmax_bytes = softmax_bytes;
+
     // Q, K, V buffers: [seq, hidden]
-    CUDA_CHECK(cudaMalloc(&d_q_buf, max_seq * enc_hidden * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_k_buf, max_seq * enc_hidden * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_v_buf, max_seq * enc_hidden * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_q_buf, qkv_bytes));
+    encoder_note_alloc(qkv_bytes);
+    CUDA_CHECK(cudaMalloc(&d_k_buf, qkv_bytes));
+    encoder_note_alloc(qkv_bytes);
+    CUDA_CHECK(cudaMalloc(&d_v_buf, qkv_bytes));
+    encoder_note_alloc(qkv_bytes);
 
     // QK^T and attention: [heads, seq, seq]
-    CUDA_CHECK(cudaMalloc(&d_qk_buf, enc_heads * max_seq * max_seq * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_attn_buf, enc_heads * max_seq * max_seq * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_qk_buf, attn_matrix_bytes));
+    encoder_note_alloc(attn_matrix_bytes);
+    CUDA_CHECK(cudaMalloc(&d_attn_buf, attn_matrix_bytes));
+    encoder_note_alloc(attn_matrix_bytes);
 
     // Attention output: [seq, hidden]
-    CUDA_CHECK(cudaMalloc(&d_attn_out, max_seq * enc_hidden * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_attn_out, attn_out_bytes));
+    encoder_note_alloc(attn_out_bytes);
 
     // Hidden and residual buffers: [seq, hidden]
-    CUDA_CHECK(cudaMalloc(&d_hidden_buf, max_seq * enc_ffn * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMalloc(&d_residual, max_seq * enc_hidden * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_hidden_buf, hidden_ffn_bytes));
+    encoder_note_alloc(hidden_ffn_bytes);
+    CUDA_CHECK(cudaMalloc(&d_residual, residual_bytes));
+    encoder_note_alloc(residual_bytes);
 
     // Softmax temp buffers
-    CUDA_CHECK(cudaMalloc(&d_softmax_max, max_seq * enc_heads * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_softmax_sum, max_seq * enc_heads * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_softmax_max, softmax_bytes));
+    encoder_note_alloc(softmax_bytes);
+    CUDA_CHECK(cudaMalloc(&d_softmax_sum, softmax_bytes));
+    encoder_note_alloc(softmax_bytes);
 
     buffers_allocated = true;
 }
@@ -62,17 +120,59 @@ static void free_encoder_buffers() {
     if (!buffers_allocated) return;
 
     cudaFree(d_q_buf);
+    encoder_note_free(encoder_qkv_bytes);
     cudaFree(d_k_buf);
+    encoder_note_free(encoder_qkv_bytes);
     cudaFree(d_v_buf);
+    encoder_note_free(encoder_qkv_bytes);
     cudaFree(d_qk_buf);
+    encoder_note_free(encoder_attn_matrix_bytes);
     cudaFree(d_attn_buf);
+    encoder_note_free(encoder_attn_matrix_bytes);
     cudaFree(d_attn_out);
+    encoder_note_free(encoder_attn_out_bytes);
     cudaFree(d_hidden_buf);
+    encoder_note_free(encoder_hidden_ffn_bytes);
     cudaFree(d_residual);
+    encoder_note_free(encoder_residual_bytes);
     cudaFree(d_softmax_max);
+    encoder_note_free(encoder_softmax_bytes);
     cudaFree(d_softmax_sum);
+    encoder_note_free(encoder_softmax_bytes);
+
+    d_q_buf = NULL;
+    d_k_buf = NULL;
+    d_v_buf = NULL;
+    d_qk_buf = NULL;
+    d_attn_buf = NULL;
+    d_attn_out = NULL;
+    d_hidden_buf = NULL;
+    d_residual = NULL;
+    d_softmax_max = NULL;
+    d_softmax_sum = NULL;
+    encoder_qkv_bytes = 0;
+    encoder_attn_matrix_bytes = 0;
+    encoder_attn_out_bytes = 0;
+    encoder_hidden_ffn_bytes = 0;
+    encoder_residual_bytes = 0;
+    encoder_softmax_bytes = 0;
 
     buffers_allocated = false;
+}
+
+extern "C" void encoder_scratch_profile_reset(void) {
+    memset(&encoder_scratch_stats, 0, sizeof(encoder_scratch_stats));
+}
+
+extern "C" void encoder_scratch_profile_get(ScratchProfileStats *out_stats) {
+    if (out_stats == NULL) {
+        return;
+    }
+    *out_stats = encoder_scratch_stats;
+}
+
+extern "C" void encoder_cleanup(void) {
+    free_encoder_buffers();
 }
 
 /* softmax handled by softmax_inplace from kernels.cu */
@@ -96,6 +196,8 @@ void encoder_forward(
 
     char name_buf[256];
     const Tensor *t;
+
+    (void) t;
 
     // Temporary buffer for layer output
     __nv_bfloat16 *layer_out = hidden;

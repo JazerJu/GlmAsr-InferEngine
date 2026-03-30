@@ -27,6 +27,7 @@ typedef struct {
     int         max_seqs;
     int         max_batched_tokens;
     int         block_size;
+    int         estimated_blocks_in_use;
 } Scheduler;
 
 typedef struct {
@@ -58,6 +59,8 @@ ScheduleResult *scheduler_schedule(Scheduler *sch);
  * For prefill: seq->total_seq_len = seq->num_prompt_tokens.
  */
 void scheduler_postprocess(Scheduler *sch, ScheduleResult *result);
+
+void scheduler_release(Scheduler *sch, Sequence *seq);
 
 int scheduler_is_finished(const Scheduler *sch);
 

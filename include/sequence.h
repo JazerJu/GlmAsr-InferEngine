@@ -13,7 +13,15 @@ typedef enum {
 
 typedef struct {
     int        seq_id;
+    int        slot_idx;
     SeqStatus  status;
+
+    float     *pcm;
+    int        num_samples;
+    int        estimated_audio_tokens;
+    int        estimated_prompt_tokens;
+    int        estimated_total_tokens;
+    int        estimated_total_blocks;
 
     /* Prompt: text tokens + audio placeholder + audio embeds */
     int       *prompt_token_ids;   /* host: full prompt (text + pad placeholders) */
@@ -36,7 +44,11 @@ typedef struct {
     char      *output_text;        /* decoded UTF-8 text (set when FINISHED) */
 } Sequence;
 
-void seq_init(Sequence *s, int seq_id, int max_new_tokens);
+void seq_init(Sequence *s, int seq_id, int slot_idx, int max_new_tokens);
+
+int seq_set_audio(Sequence *s, const float *pcm, int num_samples,
+                  int estimated_audio_tokens, int estimated_prompt_tokens,
+                  int estimated_total_tokens, int estimated_total_blocks);
 
 void seq_set_prompt(Sequence *s, const int *token_ids, int num_prompt,
                      int num_audio_tokens, bf16_t *audio_embeds_gpu);
