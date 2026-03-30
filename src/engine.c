@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
+#include <time.h>
 
 #include "/usr/local/cuda-12.8/include/cuda_runtime.h"
 #include "/usr/local/cuda-12.8/include/cublas_v2.h"
@@ -12,7 +14,7 @@
 #include "types.h"
 #include "cuda_kernels.h"
 
-#define ENGINE_MAX_SCHED_SEQS 64
+#define ENGINE_MAX_SCHED_SEQS 256
 #define ENGINE_MAX_BATCHED_TOKENS 8192
 
 extern void decoder_decode_step_batched(
@@ -27,6 +29,244 @@ extern void decoder_decode_step_batched(
     int *seq_indices,
     bf16_t *dequant_buf,
     const ModelConfig *cfg);
+
+static int engine_profile_enabled_from_env(void) {
+    static int cached = -1;
+
+    if (cached < 0) {
+        const char *env = getenv("GLMASR_PROFILE");
+        cached = (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+
+    return cached;
+}
+
+static uint64_t engine_now_ns(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+static double engine_ns_to_ms(uint64_t ns) {
+    return (double) ns / 1000000.0;
+}
+
+static void engine_profile_record_duration(uint64_t elapsed_ns,
+                                           uint64_t *total_ns,
+                                           uint64_t *max_ns) {
+    if (total_ns != NULL) {
+        *total_ns += elapsed_ns;
+    }
+    if (max_ns != NULL && elapsed_ns > *max_ns) {
+        *max_ns = elapsed_ns;
+    }
+}
+
+static void engine_profile_note_hist(uint64_t *hist, int batch_size) {
+    int idx;
+
+    if (hist == NULL || batch_size <= 0) {
+        return;
+    }
+
+    idx = batch_size;
+    if (idx >= GLMASR_PROFILE_BATCH_HIST_BINS) {
+        idx = GLMASR_PROFILE_BATCH_HIST_BINS - 1;
+    }
+    hist[idx]++;
+}
+
+static uint64_t engine_audio_embed_bytes(const ModelConfig *cfg, int num_audio_tokens) {
+    if (cfg == NULL || num_audio_tokens <= 0) {
+        return 0;
+    }
+
+    return (uint64_t) num_audio_tokens * (uint64_t) cfg->dec_hidden * (uint64_t) sizeof(bf16_t);
+}
+
+static void engine_profile_note_audio_alloc(Engine *eng, uint64_t bytes) {
+    if (eng == NULL || !eng->profile.enabled || bytes == 0) {
+        return;
+    }
+
+    eng->profile.audio_embed_alloc_calls++;
+    eng->profile.audio_embed_alloc_bytes += bytes;
+    eng->profile.audio_embed_live_bytes += bytes;
+    if (eng->profile.audio_embed_live_bytes > eng->profile.audio_embed_peak_live_bytes) {
+        eng->profile.audio_embed_peak_live_bytes = eng->profile.audio_embed_live_bytes;
+    }
+}
+
+static void engine_profile_note_audio_free(Engine *eng, uint64_t bytes) {
+    if (eng == NULL || !eng->profile.enabled || bytes == 0) {
+        return;
+    }
+
+    eng->profile.audio_embed_free_calls++;
+    eng->profile.audio_embed_free_bytes += bytes;
+    if (eng->profile.audio_embed_live_bytes >= bytes) {
+        eng->profile.audio_embed_live_bytes -= bytes;
+    } else {
+        eng->profile.audio_embed_live_bytes = 0;
+    }
+}
+
+static void engine_profile_note_scheduler(Engine *eng) {
+    if (eng == NULL || !eng->profile.enabled) {
+        return;
+    }
+
+    if (eng->scheduler.waiting_len > eng->profile.waiting_peak) {
+        eng->profile.waiting_peak = eng->scheduler.waiting_len;
+    }
+    if (eng->scheduler.running_len > eng->profile.running_peak) {
+        eng->profile.running_peak = eng->scheduler.running_len;
+    }
+}
+
+static void engine_profile_note_pool(Engine *eng) {
+    int free_blocks;
+
+    if (eng == NULL || !eng->profile.enabled || eng->model == NULL || eng->model->kv_pool == NULL) {
+        return;
+    }
+
+    free_blocks = eng->model->kv_pool->free_top;
+    if (eng->profile.free_blocks_low_water < 0 || free_blocks < eng->profile.free_blocks_low_water) {
+        eng->profile.free_blocks_low_water = free_blocks;
+    }
+}
+
+static int engine_profile_has_data(const Engine *eng) {
+    if (eng == NULL || !eng->profile.enabled) {
+        return 0;
+    }
+
+    return eng->profile.admission_calls > 0 ||
+           eng->profile.step_calls > 0 ||
+           eng->profile.prefill_batches > 0 ||
+           eng->profile.decode_batches > 0 ||
+           eng->profile.audio_embed_alloc_calls > 0;
+}
+
+static void engine_profile_print_hist(const char *label, const uint64_t *hist) {
+    int printed = 0;
+
+    fprintf(stderr, "  %s=", label);
+    for (int i = 1; i < GLMASR_PROFILE_BATCH_HIST_BINS; i++) {
+        if (hist[i] == 0) {
+            continue;
+        }
+        fprintf(stderr, "%s%d:%" PRIu64, printed ? "," : "", i, hist[i]);
+        printed = 1;
+    }
+    if (!printed) {
+        fprintf(stderr, "none");
+    }
+    fputc('\n', stderr);
+}
+
+static void engine_profile_reset(Engine *eng) {
+    int enabled;
+    int free_blocks_low_water = -1;
+
+    if (eng == NULL) {
+        return;
+    }
+
+    enabled = eng->profile.enabled;
+    if (enabled && eng->model != NULL && eng->model->kv_pool != NULL) {
+        free_blocks_low_water = eng->model->kv_pool->free_top;
+    }
+
+    memset(&eng->profile, 0, sizeof(eng->profile));
+    eng->profile.enabled = enabled;
+    eng->profile.free_blocks_low_water = free_blocks_low_water;
+
+    if (enabled) {
+        encoder_scratch_profile_reset();
+        decoder_scratch_profile_reset();
+    }
+}
+
+static void engine_profile_report(Engine *eng, const char *scope) {
+    ScratchProfileStats encoder_stats;
+    ScratchProfileStats decoder_stats;
+    int total_blocks = 0;
+
+    if (!engine_profile_has_data(eng)) {
+        return;
+    }
+
+    memset(&encoder_stats, 0, sizeof(encoder_stats));
+    memset(&decoder_stats, 0, sizeof(decoder_stats));
+    encoder_scratch_profile_get(&encoder_stats);
+    decoder_scratch_profile_get(&decoder_stats);
+
+    if (eng->model != NULL && eng->model->kv_pool != NULL) {
+        total_blocks = eng->model->kv_pool->num_blocks;
+    }
+
+    fprintf(stderr, "GLMASR_PROFILE scope=%s\n", scope != NULL ? scope : "run");
+    fprintf(stderr,
+            "  admission calls=%" PRIu64 " total_ms=%.3f max_ms=%.3f\n",
+            eng->profile.admission_calls,
+            engine_ns_to_ms(eng->profile.admission_ns_total),
+            engine_ns_to_ms(eng->profile.admission_ns_max));
+    fprintf(stderr,
+            "  engine_step calls=%" PRIu64 " total_ms=%.3f max_ms=%.3f\n",
+            eng->profile.step_calls,
+            engine_ns_to_ms(eng->profile.step_ns_total),
+            engine_ns_to_ms(eng->profile.step_ns_max));
+    fprintf(stderr,
+            "  prefill batches=%" PRIu64 " seqs=%" PRIu64 " total_ms=%.3f max_ms=%.3f\n",
+            eng->profile.prefill_batches,
+            eng->profile.prefill_seqs,
+            engine_ns_to_ms(eng->profile.prefill_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_ns_max));
+    fprintf(stderr,
+            "  decode batches=%" PRIu64 " tokens=%" PRIu64 " total_ms=%.3f max_ms=%.3f\n",
+            eng->profile.decode_batches,
+            eng->profile.decode_tokens,
+            engine_ns_to_ms(eng->profile.decode_ns_total),
+            engine_ns_to_ms(eng->profile.decode_ns_max));
+    fprintf(stderr,
+            "  scheduler peaks waiting=%d running=%d free_blocks_low_water=%d/%d\n",
+            eng->profile.waiting_peak,
+            eng->profile.running_peak,
+            eng->profile.free_blocks_low_water,
+            total_blocks);
+    engine_profile_print_hist("prefill_batch_hist", eng->profile.prefill_batch_hist);
+    engine_profile_print_hist("decode_batch_hist", eng->profile.decode_batch_hist);
+    fprintf(stderr,
+            "  audio_embed_scratch alloc_calls=%" PRIu64 " free_calls=%" PRIu64
+            " alloc_mb=%.3f free_mb=%.3f live_mb=%.3f peak_live_mb=%.3f\n",
+            eng->profile.audio_embed_alloc_calls,
+            eng->profile.audio_embed_free_calls,
+            (double) eng->profile.audio_embed_alloc_bytes / (1024.0 * 1024.0),
+            (double) eng->profile.audio_embed_free_bytes / (1024.0 * 1024.0),
+            (double) eng->profile.audio_embed_live_bytes / (1024.0 * 1024.0),
+            (double) eng->profile.audio_embed_peak_live_bytes / (1024.0 * 1024.0));
+    fprintf(stderr,
+            "  encoder_scratch alloc_calls=%" PRIu64 " free_calls=%" PRIu64
+            " alloc_mb=%.3f free_mb=%.3f live_mb=%.3f peak_mb=%.3f\n",
+            encoder_stats.alloc_calls,
+            encoder_stats.free_calls,
+            (double) encoder_stats.alloc_bytes / (1024.0 * 1024.0),
+            (double) encoder_stats.free_bytes / (1024.0 * 1024.0),
+            (double) encoder_stats.current_bytes / (1024.0 * 1024.0),
+            (double) encoder_stats.peak_bytes / (1024.0 * 1024.0));
+    fprintf(stderr,
+            "  decoder_scratch alloc_calls=%" PRIu64 " free_calls=%" PRIu64
+            " alloc_mb=%.3f free_mb=%.3f live_mb=%.3f peak_mb=%.3f\n",
+            decoder_stats.alloc_calls,
+            decoder_stats.free_calls,
+            (double) decoder_stats.alloc_bytes / (1024.0 * 1024.0),
+            (double) decoder_stats.free_bytes / (1024.0 * 1024.0),
+            (double) decoder_stats.current_bytes / (1024.0 * 1024.0),
+            (double) decoder_stats.peak_bytes / (1024.0 * 1024.0));
+}
 
 static void engine_alloc_workspace(Engine *eng) {
     ModelConfig *cfg = &eng->model->cfg;
@@ -90,7 +330,10 @@ static void engine_free_workspace(Engine *eng) {
     if (eng->ws_d_embed) { cudaFree(eng->ws_d_embed); eng->ws_d_embed = NULL; }
     if (eng->ws_d_single_id) { cudaFree(eng->ws_d_single_id); eng->ws_d_single_id = NULL; }
     if (eng->ws_d_sr_seq_lens) { cudaFree(eng->ws_d_sr_seq_lens); eng->ws_d_sr_seq_lens = NULL; }
+    lm_head_cleanup();
     mel_cleanup();
+    encoder_cleanup();
+    decoder_cleanup_all();
 }
 
 static const int k_transcribe_prompt_tokens[] = {
@@ -138,6 +381,73 @@ static int build_prompt_input_ids(const ModelConfig *cfg,
     return 0;
 }
 
+static int estimate_audio_tokens_from_samples(int num_samples) {
+    int frames;
+    int conv2;
+
+    if (num_samples <= 0) {
+        return 1;
+    }
+
+    frames = (num_samples + 159) / 160;
+    conv2 = (frames + 1) / 2;
+    return (conv2 + 3) / 4;
+}
+
+static int engine_acquire_slot(Engine *eng) {
+    if (eng == NULL || eng->free_slot_count <= 0 || eng->free_slots == NULL) {
+        return -1;
+    }
+
+    return eng->free_slots[--eng->free_slot_count];
+}
+
+static void engine_release_slot(Engine *eng, int slot_idx) {
+    if (eng == NULL || eng->free_slots == NULL || slot_idx < 0 || slot_idx >= eng->max_seqs ||
+        eng->free_slot_count >= eng->max_seqs) {
+        return;
+    }
+
+    eng->free_slots[eng->free_slot_count++] = slot_idx;
+}
+
+static void engine_queue_result(Engine *eng, int seq_id, char *text) {
+    if (eng == NULL || eng->pending_results == NULL || text == NULL ||
+        eng->pending_result_count >= eng->max_seqs) {
+        free(text);
+        return;
+    }
+
+    eng->pending_results[eng->pending_result_count].seq_id = seq_id;
+    eng->pending_results[eng->pending_result_count].text = text;
+    eng->pending_result_count++;
+}
+
+static void engine_drain_results(Engine *eng, EngineResult *results, int *n_results, int max_results) {
+    int copied;
+
+    if (eng == NULL || results == NULL || n_results == NULL || max_results <= 0) {
+        return;
+    }
+
+    copied = 0;
+    while (copied < max_results && eng->pending_result_count > 0) {
+        results[copied] = eng->pending_results[0];
+        eng->pending_results[0].seq_id = 0;
+        eng->pending_results[0].text = NULL;
+        copied++;
+        eng->pending_result_count--;
+        if (eng->pending_result_count > 0) {
+            memmove(eng->pending_results, eng->pending_results + 1,
+                    (size_t) eng->pending_result_count * sizeof(*eng->pending_results));
+        }
+        eng->pending_results[eng->pending_result_count].seq_id = 0;
+        eng->pending_results[eng->pending_result_count].text = NULL;
+    }
+
+    *n_results = copied;
+}
+
 static char *decode_generated_text(Engine *eng, const int *generated_tokens, int n_generated) {
     ModelConfig *cfg = &eng->model->cfg;
     int start_idx = 0;
@@ -174,7 +484,7 @@ static void prepare_single_request_kv_pool(Model *m) {
     }
 
     block_size = m->kv_pool->block_size > 0 ? m->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
-    max_audio_tokens = ((m->cfg.max_audio_frames + 1) / 2) / 4;
+    max_audio_tokens = (((m->cfg.max_audio_frames + 1) / 2) + 3) / 4;
     max_total_tokens = 19 + max_audio_tokens + m->cfg.max_new_tokens;
     needed_blocks = (max_total_tokens + block_size - 1) / block_size;
 
@@ -209,22 +519,25 @@ static int prepare_scheduler_kv_pool(Model *m, int max_seqs) {
     }
 
     block_size = m->kv_pool->block_size > 0 ? m->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
-    max_audio_tokens = ((m->cfg.max_audio_frames + 1) / 2) / 4;
+    max_audio_tokens = (((m->cfg.max_audio_frames + 1) / 2) + 3) / 4;
     max_total_tokens = 19 + max_audio_tokens + m->cfg.max_new_tokens;
     needed_blocks_per_seq = (max_total_tokens + block_size - 1) / block_size;
-    if (needed_blocks_per_seq < 4) {
-        needed_blocks_per_seq = 4;
+    if (needed_blocks_per_seq < 1) {
+        needed_blocks_per_seq = 1;
     }
 
-    total_blocks = needed_blocks_per_seq * max_seqs;
-    if (m->kv_pool->num_blocks > 0 && total_blocks > m->kv_pool->num_blocks) {
-        total_blocks = m->kv_pool->num_blocks;
-    }
+    kv_pool_free(m->kv_pool);
+    m->kv_pool->max_seqs = max_seqs;
+    m->kv_pool->max_blocks_per_seq = needed_blocks_per_seq;
+
+    total_blocks = kv_pool_warmup(block_size,
+                                  m->cfg.dec_layers,
+                                  m->cfg.dec_kv_heads,
+                                  m->cfg.dec_head_dim);
     if (total_blocks < needed_blocks_per_seq) {
         total_blocks = needed_blocks_per_seq;
     }
 
-    kv_pool_free(m->kv_pool);
     m->kv_pool->max_seqs = max_seqs;
     m->kv_pool->max_blocks_per_seq = needed_blocks_per_seq;
     if (kv_pool_init(m->kv_pool, total_blocks, block_size,
@@ -303,6 +616,7 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
 
     err = cudaMalloc((void**)&proj2, (size_t)n_concat * cfg->dec_hidden * sizeof(bf16_t));
     CHECK(err == cudaSuccess, "cudaMalloc proj2 failed: %s", cudaGetErrorString(err));
+    engine_profile_note_audio_alloc(eng, engine_audio_embed_bytes(cfg, n_concat));
 
     Tensor *w2 = ws_get(ws, "multi_modal_projector.linear_2.weight");
     Tensor *b2 = ws_get(ws, "multi_modal_projector.linear_2.bias");
@@ -317,6 +631,59 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     return proj2;
 }
 
+static int materialize_sequence_prompt(Engine *eng, Sequence *seq) {
+    ModelConfig *cfg;
+    bf16_t *audio_embeds;
+    int actual_audio_tokens;
+    int *prompt_ids;
+    int total_seq;
+
+    if (eng == NULL || seq == NULL || seq->prompt_token_ids != NULL) {
+        return 0;
+    }
+
+    cfg = &eng->model->cfg;
+    audio_embeds = encode_audio(eng, seq->pcm, seq->num_samples, &actual_audio_tokens);
+    if (audio_embeds == NULL) {
+        return -1;
+    }
+    if (build_prompt_input_ids(cfg, actual_audio_tokens, &prompt_ids, &total_seq) != 0) {
+        engine_profile_note_audio_free(eng, engine_audio_embed_bytes(cfg, actual_audio_tokens));
+        cudaFree(audio_embeds);
+        return -1;
+    }
+
+    seq_set_prompt(seq, prompt_ids, total_seq, actual_audio_tokens, audio_embeds);
+    seq->estimated_audio_tokens = actual_audio_tokens;
+    seq->estimated_prompt_tokens = total_seq;
+    seq->estimated_total_tokens = total_seq + seq->max_new_tokens;
+    seq->estimated_total_blocks = (total_seq + eng->model->kv_pool->block_size - 1) /
+                                  eng->model->kv_pool->block_size;
+    free(prompt_ids);
+    free(seq->pcm);
+    seq->pcm = NULL;
+    seq->num_samples = 0;
+    return 0;
+}
+
+static int engine_append_block(Engine *eng, Sequence *seq) {
+    int block_id;
+
+    if (eng == NULL || eng->model == NULL || eng->model->kv_pool == NULL ||
+        seq == NULL || seq->bt.h_table == NULL || seq->bt.num_blocks >= seq->bt.max_blocks) {
+        return -1;
+    }
+
+    block_id = kv_pool_alloc_block(eng->model->kv_pool);
+    if (block_id < 0) {
+        return -1;
+    }
+
+    seq->bt.h_table[seq->bt.num_blocks++] = block_id;
+    block_table_upload(&seq->bt);
+    return 0;
+}
+
 static int prefill_sequence(Engine *eng,
                             Sequence *seq,
                             const Tensor *embed_tokens,
@@ -325,8 +692,23 @@ static int prefill_sequence(Engine *eng,
     cublasHandle_t handle = (cublasHandle_t)m->cublas;
     ModelConfig *cfg = &m->cfg;
     WeightStore *ws = &m->ws;
-    int total_seq = seq->num_prompt_tokens;
+    int total_seq;
+    int needed_blocks;
     int first_token = 0;
+
+    decoder_cleanup();
+
+    if (materialize_sequence_prompt(eng, seq) != 0) {
+        return -1;
+    }
+
+    total_seq = seq->num_prompt_tokens;
+    needed_blocks = (total_seq + m->kv_pool->block_size - 1) / m->kv_pool->block_size;
+    while (seq->bt.num_blocks < needed_blocks) {
+        if (engine_append_block(eng, seq) != 0) {
+            return -1;
+        }
+    }
 
     cudaMemcpy(eng->ws_d_pf_ids, seq->prompt_token_ids,
                (size_t)total_seq * sizeof(int), cudaMemcpyHostToDevice);
@@ -344,11 +726,11 @@ static int prefill_sequence(Engine *eng,
     decoder_prefill_paged(handle, ws, eng->ws_d_pf_input, total_seq,
                           m->kv_pool, &seq->bt,
                           (bf16_t *)m->dequant_buf.data, cfg);
-
     lm_head_argmax(eng->ws_d_pf_input + (size_t)(total_seq - 1) * cfg->dec_hidden,
                    (const bf16_t *)lm_head_w->data,
                    cfg->dec_hidden, cfg->vocab_size, &first_token);
 
+    seq->total_seq_len = total_seq;
     seq->generated_ids[0] = first_token;
     seq->n_generated = 1;
     if (is_eos(first_token, cfg)) {
@@ -361,6 +743,8 @@ static int prefill_sequence(Engine *eng,
         cudaFree(seq->audio_embeds);
         seq->audio_embeds = NULL;
     }
+    free(seq->prompt_token_ids);
+    seq->prompt_token_ids = NULL;
 
     return 0;
 }
@@ -380,6 +764,8 @@ static int mixed_batch(Engine *eng,
                        const Tensor *lm_head_w) {
     int num_prefill = 0;
     int num_decode = 0;
+    uint64_t start_ns;
+    uint64_t elapsed_ns;
 
     /* Count prefill vs decode sequences */
     for (int i = 0; i < sr->num_seqs; i++) {
@@ -391,10 +777,22 @@ static int mixed_batch(Engine *eng,
     }
 
     /* Process prefill sequences first (they need full prompt embedding) */
+    start_ns = (eng->profile.enabled && num_prefill > 0) ? engine_now_ns() : 0;
     for (int i = 0; i < sr->num_seqs; i++) {
         if (sr->seq_input_lens[i] > 1) {
-            prefill_sequence(eng, sr->seqs[i], embed_tokens, lm_head_w);
+            CHECK(prefill_sequence(eng, sr->seqs[i], embed_tokens, lm_head_w) == 0,
+                  "prefill_sequence failed for seq %d", sr->seqs[i]->seq_id);
         }
+    }
+    if (eng->profile.enabled && num_prefill > 0) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        eng->profile.prefill_batches++;
+        eng->profile.prefill_seqs += (uint64_t) num_prefill;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_ns_total,
+                                       &eng->profile.prefill_ns_max);
+        engine_profile_note_hist(eng->profile.prefill_batch_hist, num_prefill);
+        engine_profile_note_pool(eng);
     }
 
     /* Process decode sequences together (if any) */
@@ -415,7 +813,19 @@ static int mixed_batch(Engine *eng,
             }
         }
 
-        decode_batch(eng, &decode_sr, embed_tokens, lm_head_w);
+        start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+        CHECK(decode_batch(eng, &decode_sr, embed_tokens, lm_head_w) == 0,
+              "decode_batch failed");
+        if (eng->profile.enabled) {
+            elapsed_ns = engine_now_ns() - start_ns;
+            eng->profile.decode_batches++;
+            eng->profile.decode_tokens += (uint64_t) num_decode;
+            engine_profile_record_duration(elapsed_ns,
+                                           &eng->profile.decode_ns_total,
+                                           &eng->profile.decode_ns_max);
+            engine_profile_note_hist(eng->profile.decode_batch_hist, num_decode);
+            engine_profile_note_pool(eng);
+        }
 
         free(decode_sr.seqs);
         free(decode_sr.seq_input_lens);
@@ -475,13 +885,15 @@ static int decode_batch(Engine *eng,
                                 num_seqs, seq_indices,
                                 (bf16_t *)m->dequant_buf.data, cfg);
 
+    lm_head_argmax_batched(handle,
+                           (const bf16_t *) eng->ws_d_batch_q,
+                           (const bf16_t *) lm_head_w->data,
+                           num_seqs, cfg->dec_hidden, cfg->vocab_size,
+                           h_prev_ids);
+
     for (int i = 0; i < num_seqs; i++) {
         Sequence *seq = sr->seqs[i];
-        int next_token = 0;
-
-        lm_head_argmax(query_ptrs[i],
-                       (const bf16_t *)lm_head_w->data,
-                       cfg->dec_hidden, cfg->vocab_size, &next_token);
+        int next_token = h_prev_ids[i];
         seq->generated_ids[seq->n_generated] = next_token;
         if (is_eos(next_token, cfg)) {
             seq->eos_reason = 1;
@@ -504,6 +916,12 @@ static void finish_sequence(Engine *eng,
                             EngineResult *results,
                             int *n_results,
                             int max_results) {
+    char *queued_text;
+
+    (void) results;
+    (void) n_results;
+    (void) max_results;
+
     if (seq->status == SEQ_FINISHED) {
         return;
     }
@@ -513,6 +931,8 @@ static void finish_sequence(Engine *eng,
     }
 
     if (seq->audio_embeds) {
+        engine_profile_note_audio_free(eng,
+                                       engine_audio_embed_bytes(&eng->model->cfg, seq->num_audio_tokens));
         cudaFree(seq->audio_embeds);
         seq->audio_embeds = NULL;
     }
@@ -521,34 +941,40 @@ static void finish_sequence(Engine *eng,
         block_table_upload(&seq->bt);
     }
 
+    queued_text = seq->output_text;
+    seq->output_text = NULL;
     seq->status = SEQ_FINISHED;
+    scheduler_release(&eng->scheduler, seq);
     eng->sequences_done++;
-
-    if (results != NULL && n_results != NULL && *n_results < max_results) {
-        results[*n_results].seq_id = seq->seq_id;
-        results[*n_results].text = seq->output_text;
-        seq->output_text = NULL;
-        (*n_results)++;
-    }
+    engine_queue_result(eng, seq->seq_id, queued_text);
+    engine_profile_note_scheduler(eng);
+    engine_profile_note_pool(eng);
 }
 
-static void compact_running_sequences(Scheduler *sch) {
+static void compact_running_sequences(Engine *eng) {
     int dst = 0;
+    Scheduler *sch;
 
-    if (!sch) {
+    if (!eng) {
         return;
     }
+
+    sch = &eng->scheduler;
 
     for (int src = 0; src < sch->running_len; src++) {
         Sequence *seq = sch->running[src];
         if (seq && seq->status != SEQ_FINISHED) {
             sch->running[dst++] = seq;
+        } else if (seq != NULL) {
+            engine_release_slot(eng, seq->slot_idx);
+            seq_free(seq);
         }
     }
     for (int i = dst; i < sch->running_len; i++) {
         sch->running[i] = NULL;
     }
     sch->running_len = dst;
+    engine_profile_note_scheduler(eng);
 }
 
 static int sequence_is_finished(const Sequence *seq, const ModelConfig *cfg) {
@@ -566,6 +992,8 @@ static int sequence_is_finished(const Sequence *seq, const ModelConfig *cfg) {
 }
 
 int engine_init(Engine *eng, const char *model_dir) {
+    int i;
+
     memset(eng, 0, sizeof(*eng));
 
     eng->model = calloc(1, sizeof(Model));
@@ -589,17 +1017,26 @@ int engine_init(Engine *eng, const char *model_dir) {
     memset(&eng->mel_filters, 0, sizeof(Tensor));
     eng->max_seqs = ENGINE_MAX_SCHED_SEQS;
     eng->sequences = calloc((size_t)eng->max_seqs, sizeof(Sequence));
-    if (!eng->sequences) {
+    eng->pending_results = calloc((size_t)eng->max_seqs, sizeof(EngineResult));
+    eng->free_slots = calloc((size_t)eng->max_seqs, sizeof(int));
+    if (!eng->sequences || !eng->pending_results || !eng->free_slots) {
         engine_free(eng);
         return -1;
     }
 
+    eng->free_slot_count = eng->max_seqs;
+    for (i = 0; i < eng->max_seqs; ++i) {
+        eng->free_slots[i] = eng->max_seqs - 1 - i;
+    }
+
+    engine_alloc_workspace(eng);
     if (eng->model->kv_pool) {
         prepare_scheduler_kv_pool(eng->model, eng->max_seqs);
     }
     scheduler_init(&eng->scheduler, eng->model->kv_pool,
                    eng->max_seqs, ENGINE_MAX_BATCHED_TOKENS);
-    engine_alloc_workspace(eng);
+    eng->profile.enabled = engine_profile_enabled_from_env();
+    engine_profile_reset(eng);
 
     return 0;
 }
@@ -612,12 +1049,14 @@ void engine_free(Engine *eng) {
     engine_free_workspace(eng);
 
     if (eng->sequences) {
-        for (int i = 0; i < eng->next_seq_id; i++) {
+        for (int i = 0; i < eng->max_seqs; i++) {
             Sequence *seq = &eng->sequences[i];
             if (eng->model && eng->model->kv_pool && seq->bt.num_blocks > 0) {
                 block_table_free(&seq->bt, eng->model->kv_pool);
             }
             if (seq->audio_embeds) {
+                engine_profile_note_audio_free(eng,
+                                               engine_audio_embed_bytes(&eng->model->cfg, seq->num_audio_tokens));
                 cudaFree(seq->audio_embeds);
                 seq->audio_embeds = NULL;
             }
@@ -626,6 +1065,18 @@ void engine_free(Engine *eng) {
         free(eng->sequences);
         eng->sequences = NULL;
     }
+
+    if (eng->pending_results) {
+        for (int i = 0; i < eng->pending_result_count; ++i) {
+            free(eng->pending_results[i].text);
+            eng->pending_results[i].text = NULL;
+        }
+        free(eng->pending_results);
+        eng->pending_results = NULL;
+    }
+
+    free(eng->free_slots);
+    eng->free_slots = NULL;
 
     scheduler_free(&eng->scheduler);
 
@@ -646,7 +1097,9 @@ void engine_free(Engine *eng) {
     }
 
     eng->max_seqs = 0;
-    eng->next_seq_id = 0;
+    eng->next_request_id = 0;
+    eng->free_slot_count = 0;
+    eng->pending_result_count = 0;
     eng->sequences_ready = 0;
     eng->sequences_done = 0;
 }
@@ -654,55 +1107,118 @@ void engine_free(Engine *eng) {
 void engine_reset_batch(Engine *eng) {
     int i;
     if (!eng) return;
-    eng->next_seq_id = 0;
+    eng->free_slot_count = eng->max_seqs;
+    eng->pending_result_count = 0;
     eng->sequences_ready = 0;
     eng->sequences_done = 0;
     scheduler_reset(&eng->scheduler);
     for (i = 0; i < eng->max_seqs; i++) {
+        if (eng->pending_results) {
+            free(eng->pending_results[i].text);
+            eng->pending_results[i].text = NULL;
+            eng->pending_results[i].seq_id = 0;
+        }
+        if (eng->free_slots) {
+            eng->free_slots[i] = eng->max_seqs - 1 - i;
+        }
+        if (eng->sequences[i].audio_embeds) {
+            engine_profile_note_audio_free(eng,
+                                           engine_audio_embed_bytes(&eng->model->cfg,
+                                                                    eng->sequences[i].num_audio_tokens));
+            cudaFree(eng->sequences[i].audio_embeds);
+            eng->sequences[i].audio_embeds = NULL;
+        }
         seq_free(&eng->sequences[i]);
     }
     if (eng->model && eng->model->kv_pool) {
         kv_pool_zero_cache(eng->model->kv_pool);
     }
+    engine_profile_note_scheduler(eng);
+    engine_profile_note_pool(eng);
+}
+
+void engine_profile_report_run(Engine *eng, const char *scope) {
+    engine_profile_note_scheduler(eng);
+    engine_profile_note_pool(eng);
+    engine_profile_report(eng, scope);
+}
+
+void engine_profile_reset_run(Engine *eng) {
+    engine_profile_reset(eng);
 }
 
 int engine_submit(Engine *eng, const float *pcm, int num_samples) {
     ModelConfig *cfg;
     Sequence *seq;
-    bf16_t *audio_embeds;
-    int actual_audio_tokens = 0;
-    int *prompt_ids = NULL;
-    int total_seq = 0;
+    int slot_idx;
+    int estimated_audio_tokens;
+    int estimated_prompt_tokens;
+    int estimated_total_tokens;
+    int estimated_total_blocks;
+    int block_size;
+    uint64_t start_ns = 0;
+    uint64_t elapsed_ns;
 
-    if (!eng || !eng->model || !eng->model->kv_pool) {
+    if (eng != NULL && eng->profile.enabled) {
+        start_ns = engine_now_ns();
+    }
+
+    if (!eng || !eng->model || !eng->model->kv_pool || pcm == NULL || num_samples <= 0) {
         return -1;
     }
-    if (eng->next_seq_id >= eng->max_seqs) {
+    slot_idx = engine_acquire_slot(eng);
+    if (slot_idx < 0) {
         return -1;
     }
 
     cfg = &eng->model->cfg;
-    audio_embeds = encode_audio(eng, pcm, num_samples, &actual_audio_tokens);
-    if (build_prompt_input_ids(cfg, actual_audio_tokens, &prompt_ids, &total_seq) != 0) {
-        cudaFree(audio_embeds);
-        return -1;
+    block_size = eng->model->kv_pool->block_size > 0 ? eng->model->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
+    estimated_audio_tokens = estimate_audio_tokens_from_samples(num_samples);
+    if (estimated_audio_tokens > ((cfg->max_audio_frames + 1) / 2 + 3) / 4) {
+        estimated_audio_tokens = ((cfg->max_audio_frames + 1) / 2 + 3) / 4;
+    }
+    estimated_prompt_tokens = 19 + estimated_audio_tokens;
+    estimated_total_tokens = estimated_prompt_tokens + cfg->max_new_tokens;
+    estimated_total_blocks = (estimated_prompt_tokens + block_size - 1) / block_size;
+    if (estimated_total_blocks < 1) {
+        estimated_total_blocks = 1;
     }
 
-    seq = &eng->sequences[eng->next_seq_id];
-    seq_init(seq, eng->next_seq_id, cfg->max_new_tokens);
+    seq = &eng->sequences[slot_idx];
+    if (seq->audio_embeds) {
+        cudaFree(seq->audio_embeds);
+        seq->audio_embeds = NULL;
+    }
+    seq_free(seq);
+    seq_init(seq, eng->next_request_id, slot_idx, cfg->max_new_tokens);
     seq->generated_ids = malloc((size_t)cfg->max_new_tokens * sizeof(int));
     if (!seq->generated_ids) {
-        free(prompt_ids);
-        cudaFree(audio_embeds);
+        engine_release_slot(eng, slot_idx);
         return -1;
     }
 
-    seq_set_prompt(seq, prompt_ids, total_seq, actual_audio_tokens, audio_embeds);
-    free(prompt_ids);
+    if (seq_set_audio(seq, pcm, num_samples,
+                      estimated_audio_tokens,
+                      estimated_prompt_tokens,
+                      estimated_total_tokens,
+                      estimated_total_blocks) != 0) {
+        seq_free(seq);
+        engine_release_slot(eng, slot_idx);
+        return -1;
+    }
 
     scheduler_add(&eng->scheduler, seq);
     eng->sequences_ready++;
-    eng->next_seq_id++;
+    eng->next_request_id++;
+    engine_profile_note_scheduler(eng);
+    engine_profile_note_pool(eng);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        eng->profile.admission_calls++;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.admission_ns_total,
+                                       &eng->profile.admission_ns_max);
+    }
     return seq->seq_id;
 }
 
@@ -712,6 +1228,13 @@ int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_resu
     Tensor *embed_tokens;
     Tensor *lm_head_w;
     ScheduleResult *sr;
+    uint64_t start_ns = 0;
+    uint64_t elapsed_ns;
+    int finished;
+
+    if (eng != NULL && eng->profile.enabled) {
+        start_ns = engine_now_ns();
+    }
 
     if (n_results) {
         *n_results = 0;
@@ -720,7 +1243,11 @@ int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_resu
         return 1;
     }
     if (scheduler_is_finished(&eng->scheduler)) {
-        return 1;
+        if (results != NULL && n_results != NULL && max_results > 0) {
+            engine_drain_results(eng, results, n_results, max_results);
+        }
+        finished = eng->pending_result_count == 0 ? 1 : 0;
+        goto done;
     }
 
     m = eng->model;
@@ -731,8 +1258,14 @@ int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_resu
     CHECK(lm_head_w != NULL, "lm_head weight not found");
 
     sr = scheduler_schedule(&eng->scheduler);
+    engine_profile_note_scheduler(eng);
+    engine_profile_note_pool(eng);
     if (!sr || sr->num_seqs == 0) {
-        return 1;
+        if (results != NULL && n_results != NULL && max_results > 0) {
+            engine_drain_results(eng, results, n_results, max_results);
+        }
+        finished = scheduler_is_finished(&eng->scheduler) && eng->pending_result_count == 0 ? 1 : 0;
+        goto done;
     }
 
     /* Mixed batch: handle both prefill and decode sequences together */
@@ -746,9 +1279,23 @@ int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_resu
             finish_sequence(eng, seq, results, n_results, max_results);
         }
     }
-    compact_running_sequences(&eng->scheduler);
+    compact_running_sequences(eng);
 
-    return scheduler_is_finished(&eng->scheduler) ? 1 : 0;
+    if (results != NULL && n_results != NULL && max_results > 0) {
+        engine_drain_results(eng, results, n_results, max_results);
+    }
+
+    finished = scheduler_is_finished(&eng->scheduler) && eng->pending_result_count == 0 ? 1 : 0;
+
+done:
+    if (eng != NULL && eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        eng->profile.step_calls++;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.step_ns_total,
+                                       &eng->profile.step_ns_max);
+    }
+    return finished;
 }
 
 char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {

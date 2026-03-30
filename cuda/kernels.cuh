@@ -99,6 +99,9 @@ void decoder_prefill(cublasHandle_t handle, const WeightStore *ws,
                      KVCache *kv, __nv_bfloat16 *dequant_buf,
                      const ModelConfig *cfg);
 
+void decoder_cleanup(void);
+void decoder_cleanup_all(void);
+
 void decoder_decode_step(cublasHandle_t handle, const WeightStore *ws,
                          __nv_bfloat16 *hidden,
                          KVCache *kv, __nv_bfloat16 *dequant_buf,
@@ -128,6 +131,14 @@ void decoder_decode_step_batched(cublasHandle_t handle, const WeightStore *ws,
 void lm_head_argmax(const __nv_bfloat16 *hidden,
                      const __nv_bfloat16 *lm_weight,
                      int dim, int vocab_size, int *out_token);
+
+void lm_head_argmax_batched(cublasHandle_t handle,
+                            const __nv_bfloat16 *hidden,
+                            const __nv_bfloat16 *lm_weight,
+                            int rows, int dim, int vocab_size,
+                            int *out_tokens);
+
+void lm_head_cleanup(void);
 
 void kv_cache_alloc(KVCache *kv, const ModelConfig *cfg, int max_seq);
 void kv_cache_free(KVCache *kv);

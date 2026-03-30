@@ -2,7 +2,12 @@
 #define GLMASR_CUDA_KERNELS_H
 
 #include <stdint.h>
+#include "types.h"
 #include "kv_pool.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 extern void mel_spectrogram(const float *pcm, int num_samples,
                             const float *mel_filters_transposed,
@@ -84,10 +89,20 @@ extern void encoder_forward(void *handle, const void *ws,
                             uint16_t *hidden, int seq_len,
                             const void *cfg);
 
+extern void encoder_scratch_profile_reset(void);
+extern void encoder_scratch_profile_get(ScratchProfileStats *out_stats);
+extern void encoder_cleanup(void);
+
 extern void decoder_prefill(void *handle, const void *ws,
                             uint16_t *hidden, int seq_len,
                             void *kv, uint16_t *dequant_buf,
                             const void *cfg);
+
+extern void decoder_cleanup(void);
+extern void decoder_cleanup_all(void);
+
+extern void decoder_scratch_profile_reset(void);
+extern void decoder_scratch_profile_get(ScratchProfileStats *out_stats);
 
 extern void decoder_decode_step(void *handle, const void *ws,
                                 uint16_t *hidden,
@@ -111,6 +126,14 @@ extern void lm_head_argmax(const uint16_t *hidden,
                            const uint16_t *lm_weight,
                            int dim, int vocab_size, int *out_token);
 
+extern void lm_head_argmax_batched(void *handle,
+                                   const uint16_t *hidden,
+                                   const uint16_t *lm_weight,
+                                   int rows, int dim, int vocab_size,
+                                   int *out_tokens);
+
+extern void lm_head_cleanup(void);
+
 extern void kv_cache_alloc(void *kv, const void *cfg, int max_seq);
 extern void kv_cache_free(void *kv);
 
@@ -129,5 +152,9 @@ extern void paged_decode_attention(uint16_t *out,
                                    int num_seqs, int num_q_heads,
                                    int num_kv_heads, int head_dim,
                                    int block_size, int max_blocks_per_seq);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -58,6 +58,38 @@ __device__ __forceinline__ float fp8_to_float_e4m3(uint8_t x) {
     return sign ? -v : v;
 }
 
+static __nv_bfloat16 *d_lm_head_logits = NULL;
+static int *d_lm_head_tokens = NULL;
+static size_t lm_head_logits_capacity = 0;
+static int lm_head_token_capacity = 0;
+
+static void ensure_lm_head_buffers(int rows, int vocab_size) {
+    size_t needed_logits;
+
+    if (rows <= 0 || vocab_size <= 0) {
+        return;
+    }
+
+    needed_logits = (size_t) rows * (size_t) vocab_size;
+    if (needed_logits > lm_head_logits_capacity) {
+        if (d_lm_head_logits != NULL) {
+            CUDA_CHECK(cudaFree(d_lm_head_logits));
+            d_lm_head_logits = NULL;
+        }
+        CUDA_CHECK(cudaMalloc(&d_lm_head_logits, needed_logits * sizeof(*d_lm_head_logits)));
+        lm_head_logits_capacity = needed_logits;
+    }
+
+    if (rows > lm_head_token_capacity) {
+        if (d_lm_head_tokens != NULL) {
+            CUDA_CHECK(cudaFree(d_lm_head_tokens));
+            d_lm_head_tokens = NULL;
+        }
+        CUDA_CHECK(cudaMalloc(&d_lm_head_tokens, (size_t) rows * sizeof(*d_lm_head_tokens)));
+        lm_head_token_capacity = rows;
+    }
+}
+
 /* ============================================================================
  * FP4 Dequantization: uint8 (2 FP4 values) → bf16
  * block_scales: FP8 E4M3, one per 16 elements along K dimension
@@ -653,6 +685,47 @@ __global__ void find_argmax_kernel(const float *logits, int *out_token, int voca
     *out_token = max_idx;
 }
 
+__global__ void find_argmax_bf16_batched_kernel(const __nv_bfloat16 *logits,
+                                                int *out_tokens,
+                                                int rows,
+                                                int vocab_size) {
+    __shared__ float sh_max[256];
+    __shared__ int sh_idx[256];
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    float best_val = -1e20f;
+    int best_idx = 0;
+
+    if (row >= rows) {
+        return;
+    }
+
+    logits += (size_t) row * (size_t) vocab_size;
+    for (int v = tid; v < vocab_size; v += blockDim.x) {
+        float val = __bfloat162float(logits[v]);
+        if (val > best_val) {
+            best_val = val;
+            best_idx = v;
+        }
+    }
+
+    sh_max[tid] = best_val;
+    sh_idx[tid] = best_idx;
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (tid < offset && sh_max[tid + offset] > sh_max[tid]) {
+            sh_max[tid] = sh_max[tid + offset];
+            sh_idx[tid] = sh_idx[tid + offset];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        out_tokens[row] = sh_idx[0];
+    }
+}
+
 void lm_head_argmax(const __nv_bfloat16 *hidden,
                     const __nv_bfloat16 *lm_weight,
                     int dim, int vocab_size, int *out_token) {
@@ -673,6 +746,37 @@ void lm_head_argmax(const __nv_bfloat16 *hidden,
 
     CUDA_CHECK(cudaFree(d_logits));
     CUDA_CHECK(cudaFree(d_out));
+}
+
+void lm_head_argmax_batched(cublasHandle_t handle,
+                            const __nv_bfloat16 *hidden,
+                            const __nv_bfloat16 *lm_weight,
+                            int rows, int dim, int vocab_size,
+                            int *out_tokens) {
+    if (rows <= 0) {
+        return;
+    }
+
+    ensure_lm_head_buffers(rows, vocab_size);
+    bf16_linear(handle, d_lm_head_logits, hidden, lm_weight, NULL, rows, vocab_size, dim);
+    find_argmax_bf16_batched_kernel<<<rows, 256>>>(d_lm_head_logits, d_lm_head_tokens, rows, vocab_size);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(out_tokens, d_lm_head_tokens,
+                          (size_t) rows * sizeof(*out_tokens),
+                          cudaMemcpyDeviceToHost));
+}
+
+void lm_head_cleanup(void) {
+    if (d_lm_head_logits != NULL) {
+        CUDA_CHECK(cudaFree(d_lm_head_logits));
+        d_lm_head_logits = NULL;
+    }
+    if (d_lm_head_tokens != NULL) {
+        CUDA_CHECK(cudaFree(d_lm_head_tokens));
+        d_lm_head_tokens = NULL;
+    }
+    lm_head_logits_capacity = 0;
+    lm_head_token_capacity = 0;
 }
 
 /* ============================================================================
