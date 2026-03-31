@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,43 @@ static int engine_profile_enabled_from_env(void) {
     }
 
     return cached;
+}
+
+static int engine_int_from_env_bounded(const char *name, int default_value, int min_value, int max_value) {
+    const char *env;
+    long parsed;
+    char *endptr;
+
+    env = getenv(name);
+    if (env == NULL || env[0] == '\0') {
+        return default_value;
+    }
+
+    parsed = strtol(env, &endptr, 10);
+    if (endptr == env || *endptr != '\0') {
+        return default_value;
+    }
+    if (parsed < min_value) {
+        return min_value;
+    }
+    if (parsed > max_value) {
+        return max_value;
+    }
+    return (int)parsed;
+}
+
+static int engine_max_sched_seqs(void) {
+    return engine_int_from_env_bounded("GLMASR_MAX_SEQS",
+                                       ENGINE_MAX_SCHED_SEQS,
+                                       1,
+                                       ENGINE_MAX_SCHED_SEQS);
+}
+
+static int engine_max_batched_tokens(void) {
+    return engine_int_from_env_bounded("GLMASR_MAX_BATCHED_TOKENS",
+                                       ENGINE_MAX_BATCHED_TOKENS,
+                                       1,
+                                       65536);
 }
 
 static uint64_t engine_now_ns(void) {
@@ -993,6 +1031,7 @@ static int sequence_is_finished(const Sequence *seq, const ModelConfig *cfg) {
 
 int engine_init(Engine *eng, const char *model_dir) {
     int i;
+    int max_batched_tokens;
 
     memset(eng, 0, sizeof(*eng));
 
@@ -1015,7 +1054,8 @@ int engine_init(Engine *eng, const char *model_dir) {
     }
 
     memset(&eng->mel_filters, 0, sizeof(Tensor));
-    eng->max_seqs = ENGINE_MAX_SCHED_SEQS;
+    eng->max_seqs = engine_max_sched_seqs();
+    max_batched_tokens = engine_max_batched_tokens();
     eng->sequences = calloc((size_t)eng->max_seqs, sizeof(Sequence));
     eng->pending_results = calloc((size_t)eng->max_seqs, sizeof(EngineResult));
     eng->free_slots = calloc((size_t)eng->max_seqs, sizeof(int));
@@ -1034,7 +1074,11 @@ int engine_init(Engine *eng, const char *model_dir) {
         prepare_scheduler_kv_pool(eng->model, eng->max_seqs);
     }
     scheduler_init(&eng->scheduler, eng->model->kv_pool,
-                   eng->max_seqs, ENGINE_MAX_BATCHED_TOKENS);
+                   eng->max_seqs, max_batched_tokens);
+    fprintf(stderr,
+            "Scheduler config: max_seqs=%d, max_batched_tokens=%d\n",
+            eng->max_seqs,
+            max_batched_tokens);
     eng->profile.enabled = engine_profile_enabled_from_env();
     engine_profile_reset(eng);
 

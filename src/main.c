@@ -110,6 +110,16 @@ static int process_audio_paths_continuously(Engine *eng,
             free(pcm);
 
             if (seq_id < 0) {
+                if (active_requests == 0) {
+                    fprintf(stderr, "ERROR: Failed to submit %s\n", audio_paths[next_request]);
+                    if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
+                        fprintf(stderr, "ERROR: Failed to allocate error text\n");
+                        return -1;
+                    }
+                    completed_requests++;
+                    next_request++;
+                    continue;
+                }
                 break;
             }
 
@@ -121,44 +131,9 @@ static int process_audio_paths_continuously(Engine *eng,
 
         if (active_requests == 0) {
             if (next_request < num_audio_paths) {
-                float *pcm = NULL;
-                int num_samples = 0;
-                int seq_id;
-
-                engine_reset_batch(eng);
-
-                if (load_audio_file(audio_paths[next_request], &pcm, &num_samples) != 0) {
-                    fprintf(stderr, "ERROR: Failed to load %s\n", audio_paths[next_request]);
-                    if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
-                        fprintf(stderr, "ERROR: Failed to allocate error text\n");
-                        return -1;
-                    }
-                    completed_requests++;
-                    next_request++;
-                    continue;
-                }
-
-                seq_id = engine_submit(eng, pcm, num_samples);
-                free(pcm);
-
-                if (seq_id < 0) {
-                    fprintf(stderr, "ERROR: Failed to submit %s\n", audio_paths[next_request]);
-                    if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
-                        fprintf(stderr, "ERROR: Failed to allocate error text\n");
-                        return -1;
-                    }
-                    completed_requests++;
-                    next_request++;
-                    continue;
-                }
-
-                requests[next_request].seq_id = seq_id;
-                next_request++;
-                active_requests++;
-                submitted_any = 1;
-            } else {
-                break;
+                continue;
             }
+            break;
         }
 
         if (active_requests > 0 && (next_request < num_audio_paths || !submitted_any)) {
@@ -179,10 +154,7 @@ static int process_audio_paths_continuously(Engine *eng,
                     free(results[i].text);
                 }
             }
-
-            if (finished && active_requests == 0 && next_request < num_audio_paths) {
-                engine_reset_batch(eng);
-            }
+            (void)finished;
         }
     }
 
