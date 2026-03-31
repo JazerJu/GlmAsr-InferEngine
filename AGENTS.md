@@ -1,0 +1,181 @@
+# GLM-ASR NVFP4 Inference Engine
+
+## OVERVIEW
+
+Pure CUDA C inference engine for `glm-asr-nvfp4-awq` (speech-to-text). Loads FP4-packed safetensors weights, processes PCM audio through mel spectrogram → encoder → decoder pipeline, outputs transcribed text. Target: RTX 50 series (Blackwell SM120).
+
+This file should stay focused on repo-wide guidance. Put directory-specific detail in `src/AGENTS.md`, `cuda/AGENTS.md`, and `include/AGENTS.md`.
+
+## STRUCTURE
+
+```
+Infer-engine/
+├── Makefile              # nvcc sm_120, CUDA 12.8, cuBLAS/cuFFT/cudart
+├── include/              # C ABI headers + dual-ABI bridge (see include/AGENTS.md)
+│   ├── types.h           # Core types: Tensor, ModelConfig, WeightStore, KVCache, bf16_t
+│   ├── cuda_kernels.h    # C-compatible extern declarations (uint16_t* for bf16)
+│   ├── engine.h          # Engine struct + submit/step/transcribe API
+│   ├── model.h           # Model struct + load/free
+│   ├── scheduler.h       # Prefill-first scheduler (nano-vllm style)
+│   ├── sequence.h        # Per-request sequence state + block table
+│   ├── kv_pool.h         # Paged KV cache pool (block-based, vLLM layout)
+│   ├── tokenizer.h       # BPE tokenizer load/decode
+│   └── safetensors.h     # Safetensors loader API
+├── src/                  # C implementation (see src/AGENTS.md)
+│   ├── main.c            # CLI entry: --daemon mode + --oneshot mode + batched inference
+│   ├── engine.c          # Pipeline orchestration: mel→conv→enc→concat→proj→prefill→decode
+│   ├── model.c           # config.json parser, model + KV pool initialization
+│   ├── scheduler.c       # Prefill-first scheduler with preemption
+│   ├── kv_pool.c         # Paged KV block pool: alloc/free/slot mapping/warmup
+│   ├── sequence.c        # Sequence lifecycle (init/set_prompt/free)
+│   ├── safetensors.c     # Safetensors parser: JSON header + mmap data → GPU tensors
+│   └── tokenizer.c       # BPE tokenizer: vocab + added_tokens + byte-level decode
+└── cuda/                 # CUDA kernels (see cuda/AGENTS.md)
+    ├── kernels.cu        # Core kernels: fp4_dequant, rmsnorm, rope, gelu/silu, bf16/fp4_linear, conv1d
+    ├── kernels.cuh       # CUDA-internal header (__nv_bfloat16*, cublasHandle_t typed)
+    ├── mel.cu            # Mel spectrogram (cuFFT R2C, window, mel filterbank)
+    ├── encoder.cu        # 32-layer bidirectional encoder (batched GEMM attention)
+    ├── decoder.cu        # 28-layer Llama decoder (GQA, FP4, legacy + paged KV paths)
+    ├── paged_kv.cu       # Paged KV reshape_and_cache + paged_decode_attention kernels
+    └── nvfp4_cutlass.cu  # Native NVFP4/CUTLASS GEMM path (opt-in via env var)
+```
+
+## WHERE TO LOOK
+
+| Task | Location | Notes |
+|------|----------|-------|
+| Add a new CUDA kernel | `cuda/kernels.cu` + declare in `cuda/kernels.cuh` + `include/cuda_kernels.h` | Must follow dual-ABI pattern |
+| Modify model pipeline | `src/engine.c` | encode_audio → prefill_sequence → decode_batch |
+| Change scheduler policy | `src/scheduler.c` | Prefill-first with preemption |
+| Add/remove model weights | `src/model.c` | ws_get() lookup by name |
+| Parse new config field | `src/model.c` → `model_config_from_json` | Brace-depth tracking required |
+| Fix tokenizer issue | `src/tokenizer.c` | added_tokens (ids 59247-59263) still broken |
+| Add paged attention optimization | `cuda/paged_kv.cu` | Block-based layout, warp shuffle reductions |
+| Enable native NVFP4 GEMM | `cuda/nvfp4_cutlass.cu` | Set `GLMASR_USE_CUTLASS_NVFP4=1` |
+| Change build flags/arch | `Makefile` | nvcc sm_120, -O2, CUDA 12.8 hardcoded paths |
+
+## PREREQUISITES
+
+- CUDA toolkit is expected at `/usr/local/cuda-12.8/`; both `Makefile` and some `src/*.c` files include this path directly.
+- Build target is `sm_120`; this repo is currently tuned for RTX 50 series / Blackwell.
+- `ffmpeg` is only required when the audio input is not raw `.bin` / float PCM. `.mp3` input goes through `ffmpeg` in `src/main.c`.
+- Runtime validation that exercises CUDA paths needs a working NVIDIA driver plus a GPU that supports the compiled arch.
+
+## CODE MAP
+
+### Key Types (include/types.h)
+
+| Symbol | Role |
+|--------|------|
+| `Tensor` | GPU buffer + dtype + shape |
+| `ModelConfig` | All hyperparams (enc/dec dims, vocab, special tokens) |
+| `WeightStore` | Name→Tensor lookup (linear scan, first-char fast reject) |
+| `KVCache` | Legacy contiguous per-layer KV (backward compat) |
+| `KVPool` | Paged block-based KV pool (vLLM-style) |
+| `BlockTable` | Per-sequence block mapping into KVPool |
+| `Sequence` | Per-request state (prompt, audio embeds, generation, block table) |
+| `Scheduler` | Prefill-first batch scheduler with preemption |
+| `Engine` | Top-level orchestrator: model + scheduler + workspace buffers |
+
+### Key Functions (src/engine.c)
+
+| Symbol | Role |
+|--------|------|
+| `engine_init` | Load model, tokenizer, mel filters, warmup KV pool |
+| `engine_submit` | Queue audio for transcription |
+| `engine_step` | Run one scheduler step (prefill or decode batch) |
+| `engine_transcribe` | Convenience: full pipeline → text string |
+
+### Key CUDA Entry Points
+
+| Symbol | File | Role |
+|--------|------|------|
+| `mel_spectrogram` | mel.cu | PCM → [128, T] bf16 mel |
+| `conv1d_forward` | kernels.cu | cuBLAS im2col-based 1D conv |
+| `encoder_forward` | encoder.cu | 32-layer bidirectional encoder |
+| `decoder_prefill` | decoder.cu | Full-sequence decoder prefill |
+| `decoder_decode_step` | decoder.cu | Single-token decode step |
+| `decoder_prefill_paged` | decoder.cu | Prefill with paged KV |
+| `decoder_decode_step_paged` | decoder.cu | Single-token decode with paged KV |
+| `decoder_decode_step_batched` | decoder.cu | Multi-sequence batched decode |
+| `paged_decode_attention` | paged_kv.cu | Block-table-based attention kernel |
+| `reshape_and_cache` | paged_kv.cu | Write new KV to paged cache via slot mapping |
+| `nvfp4_linear` | nvfp4_cutlass.cu | Native NVFP4 CUTLASS GEMM (opt-in) |
+| `fp4_linear` | kernels.cu | Dequant-to-bf16 then cuBLAS fallback path |
+
+## CONVENTIONS
+
+### Dual-ABI Header Pattern (CRITICAL)
+- **CUDA→CUDA calls**: use `cuda/kernels.cuh` (typed: `__nv_bfloat16*`, `cublasHandle_t`, `WeightStore*`)
+- **C→CUDA calls**: use `include/cuda_kernels.h` (opaque: `uint16_t*`, `void*` handles)
+- Bridge: `include/types.h` defines `bf16_t` → `__nv_bfloat16` under `__CUDACC__`, `uint16_t` otherwise
+
+### Naming
+- All project functions/kernels: `snake_case`
+- No camelCase except CUDA/cuBLAS APIs
+- Kernel suffix: `_kernel` (e.g., `fp4_dequant_kernel`)
+- Host launchers: same name without suffix (e.g., `fp4_dequant`)
+
+### Error Handling
+- `CHECK(cond, fmt, ...)` — CPU assertion with fprintf+exit (types.h)
+- `CUDA_CHECK(call)` — GPU error check with cudaGetErrorString+exit (CUDA only)
+- Extensive `fprintf(stderr, ...)` logging throughout (58 call sites) — mix of errors, warnings, and debug
+
+### Coding Style
+- C99 for .c files, CUDA C++ for .cu files
+- `#define WARP_SIZE 32` instead of device builtin `warpSize` (linkage issue workaround)
+- `extern "C"` wrapping required for all CUDA functions called from C
+- Three extern "C" patterns: whole-file block, section block, per-function
+- Prefer rules that match the current code over aspirational style rules. If a local `AGENTS.md` conflicts with the code, verify the code before propagating the rule.
+
+## ANTI-PATTERNS (THIS PROJECT)
+
+1. **CPU softmax loops** — Caused GPU watchdog timeouts. Always use `softmax_inplace` CUDA kernel.
+2. **cuBLAS compute type `CUDA_R_16BF`** — Use `CUBLAS_COMPUTE_32F` with float alpha/beta.
+3. **Naive conv1d triple loops** — Watchdog timeout. Use im2col + cuBLAS GEMM (already done).
+4. **`warpSize` device builtin** — Linkage error across separate compilation. Use `#define WARP_SIZE 32`.
+5. **`parse_nested_int` without brace tracking** — Exits early on nested JSON objects. Track depth.
+6. **Modifying shared pointers in config parser** — Each section needs its own `const char *` cursor.
+7. **Hardcoded CUDA paths** — `Makefile` uses `/usr/local/cuda-12.8/` absolute paths.
+
+## KNOWN ISSUES
+
+- `tokenizer.c`: `parse_added_tokens` fails — 17 special tokens (ids 59247-59263) missing
+- `include/cuda_kernels.h`: Missing `decoder_decode_step_batched` declaration (engine.c uses manual extern)
+- `cuda/kernels.cuh`: Missing `mel_cleanup` declaration (exists in cuda_kernels.h + mel.cu)
+- NVFP4 CUTLASS path is experimental — controlled by `GLMASR_USE_CUTLASS_NVFP4` env var
+
+## ENVIRONMENT VARIABLES
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `GLMASR_USE_CUTLASS_NVFP4` | disabled | Enable native NVFP4 CUTLASS GEMM (vs bf16 dequant fallback) |
+| `GLMASR_NVFP4_COMPARE_ONCE` | disabled | Compare CUTLASS vs fallback output once, log diffs |
+
+## COMMANDS
+
+```bash
+make                                  # Incremental build
+make clean && make                    # Full rebuild
+make run                              # Run with default test paths
+./glm_asr_infer --daemon              # Daemon mode (stdin/stdout protocol)
+./glm_asr_infer --model DIR --audio FILE --mel-filters FILE  # One-shot mode
+compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
+```
+
+## VERIFICATION
+
+- Build system / headers: run `make`.
+- Scheduler-only host logic: compile and run `scheduler_test.c` against `src/kv_pool.c src/scheduler.c src/sequence.c` with both `-Iinclude` and the CUDA include directory.
+- CUDA kernel or memory-layout changes: run `make`, then prefer a targeted inference smoke test; use `compute-sanitizer --tool memcheck` for suspicious memory issues.
+- CLI / audio-loading changes: test one raw PCM input and one `ffmpeg`-decoded input path if the change touched `src/main.c`.
+- Header ABI changes: verify both C callers in `src/` and CUDA callers in `cuda/` still compile; dual-ABI mismatches are a common failure mode here.
+
+## NOTES
+
+- Weight store uses linear scan O(n) with first-char fast reject — fine for 1361 tensors
+- Legacy `KVCache` (contiguous) kept alongside paged `KVPool` for backward compat
+- `scheduler_test.c` is a standalone host-side scheduler unit test, but it still depends on `src/kv_pool.c` and CUDA headers
+- Model requires ~644MB FP4 safetensors → ~2.5GB bf16 after dequant (fits 16GB VRAM)
+- Encoder handles up to 1500 tokens (30s audio → 3000 mel → conv stride 2)
+- Max decoder sequence: 19 (text prompt) + audio_tokens + 500 (max_new_tokens)

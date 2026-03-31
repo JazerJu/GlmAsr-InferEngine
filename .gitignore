@@ -5,4 +5,5 @@ audio_ref.bin
 *.o
 *.cu.o
 *.bin
+*.log
 !README.md
