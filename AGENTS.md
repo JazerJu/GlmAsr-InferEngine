@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Pure CUDA C inference engine for `glm-asr-nvfp4-awq` (speech-to-text). Loads FP4-packed safetensors weights, processes PCM audio through mel spectrogram → encoder → decoder pipeline, outputs transcribed text. Target: RTX 50 series (Blackwell SM120).
+Pure CUDA C inference engine for `glm-asr-nvfp4-awq` (speech-to-text). Loads FP4-packed safetensors weights, processes PCM/WAV audio through mel spectrogram → encoder → decoder pipeline, outputs transcribed text. Target: RTX 50 series (Blackwell SM120).
 
 This file should stay focused on repo-wide guidance. Put directory-specific detail in `src/AGENTS.md`, `cuda/AGENTS.md`, and `include/AGENTS.md`.
 
@@ -11,6 +11,12 @@ This file should stay focused on repo-wide guidance. Put directory-specific deta
 ```
 Infer-engine/
 ├── Makefile              # nvcc sm_120, CUDA 12.8, cuBLAS/cuFFT/cudart
+├── scheduler_test.c      # Standalone scheduler unit test (no make target; manual compile)
+├── eval_batch_test.py    # Batch eval script (daemon mode, LibriSpeech-style)
+├── test_prompt.py        # Quick tokenizer/prompt sanity check
+├── convert_ref.py        # Reference conversion utility
+├── third_party/
+│   └── dr_wav.h          # Single-header WAV decoder (dr_wav implementation in audio_io.c)
 ├── include/              # C ABI headers + dual-ABI bridge (see include/AGENTS.md)
 │   ├── types.h           # Core types: Tensor, ModelConfig, WeightStore, KVCache, bf16_t
 │   ├── cuda_kernels.h    # C-compatible extern declarations (uint16_t* for bf16)
@@ -20,7 +26,8 @@ Infer-engine/
 │   ├── sequence.h        # Per-request sequence state + block table
 │   ├── kv_pool.h         # Paged KV cache pool (block-based, vLLM layout)
 │   ├── tokenizer.h       # BPE tokenizer load/decode
-│   └── safetensors.h     # Safetensors loader API
+│   ├── safetensors.h     # Safetensors loader API
+│   └── audio_io.h        # Audio file loading: PCM .bin + WAV via dr_wav
 ├── src/                  # C implementation (see src/AGENTS.md)
 │   ├── main.c            # CLI entry: --daemon mode + --oneshot mode + batched inference
 │   ├── engine.c          # Pipeline orchestration: mel→conv→enc→concat→proj→prefill→decode
@@ -29,7 +36,8 @@ Infer-engine/
 │   ├── kv_pool.c         # Paged KV block pool: alloc/free/slot mapping/warmup
 │   ├── sequence.c        # Sequence lifecycle (init/set_prompt/free)
 │   ├── safetensors.c     # Safetensors parser: JSON header + mmap data → GPU tensors
-│   └── tokenizer.c       # BPE tokenizer: vocab + added_tokens + byte-level decode
+│   ├── tokenizer.c       # BPE tokenizer: vocab + added_tokens + byte-level decode
+│   └── audio_io.c        # Audio loading: raw PCM + WAV (dr_wav), dispatches by extension
 └── cuda/                 # CUDA kernels (see cuda/AGENTS.md)
     ├── kernels.cu        # Core kernels: fp4_dequant, rmsnorm, rope, gelu/silu, bf16/fp4_linear, conv1d
     ├── kernels.cuh       # CUDA-internal header (__nv_bfloat16*, cublasHandle_t typed)
@@ -37,7 +45,7 @@ Infer-engine/
     ├── encoder.cu        # 32-layer bidirectional encoder (batched GEMM attention)
     ├── decoder.cu        # 28-layer Llama decoder (GQA, FP4, legacy + paged KV paths)
     ├── paged_kv.cu       # Paged KV reshape_and_cache + paged_decode_attention kernels
-    └── nvfp4_cutlass.cu  # Native NVFP4/CUTLASS GEMM path (opt-in via env var)
+    └── nvfp4_cutlass.cu  # Native NVFP4 CUTLASS GEMM path (opt-in via env var)
 ```
 
 ## WHERE TO LOOK
@@ -53,12 +61,14 @@ Infer-engine/
 | Add paged attention optimization | `cuda/paged_kv.cu` | Block-based layout, warp shuffle reductions |
 | Enable native NVFP4 GEMM | `cuda/nvfp4_cutlass.cu` | Set `GLMASR_USE_CUTLASS_NVFP4=1` |
 | Change build flags/arch | `Makefile` | nvcc sm_120, -O2, CUDA 12.8 hardcoded paths |
+| Add audio format support | `src/audio_io.c` + `include/audio_io.h` | WAV via dr_wav, raw PCM fallback |
+| Run scheduler unit tests | `scheduler_test.c` (root) | No make target; manual compile |
 
 ## PREREQUISITES
 
 - CUDA toolkit is expected at `/usr/local/cuda-12.8/`; both `Makefile` and some `src/*.c` files include this path directly.
 - Build target is `sm_120`; this repo is currently tuned for RTX 50 series / Blackwell.
-- `ffmpeg` is only required when the audio input is not raw `.bin` / float PCM. `.mp3` input goes through `ffmpeg` in `src/main.c`.
+- `ffmpeg` is only required when the audio input is not raw `.bin` / `.wav` / float PCM. `.mp3` and other formats go through `ffmpeg` in `src/main.c`; `.wav` files are decoded natively via `dr_wav`.
 - Runtime validation that exercises CUDA paths needs a working NVIDIA driver plus a GPU that supports the compiled arch.
 
 ## CODE MAP
@@ -85,6 +95,11 @@ Infer-engine/
 | `engine_submit` | Queue audio for transcription |
 | `engine_step` | Run one scheduler step (prefill or decode batch) |
 | `engine_transcribe` | Convenience: full pipeline → text string |
+| `engine_reset_batch` | Clear batch state between runs |
+| `engine_free` | Release all GPU/host resources |
+| `mixed_batch` | Internal: dispatch prefill vs decode per-sequence |
+| `materialize_sequence_prompt` | Internal: encode audio + build prompt tokens |
+| `decode_generated_text` | Internal: token IDs → string via tokenizer |
 
 ### Key CUDA Entry Points
 
@@ -126,6 +141,7 @@ Infer-engine/
 - `#define WARP_SIZE 32` instead of device builtin `warpSize` (linkage issue workaround)
 - `extern "C"` wrapping required for all CUDA functions called from C
 - Three extern "C" patterns: whole-file block, section block, per-function
+- No `.clang-format` or `.editorconfig` — follow surrounding code in each file
 - Prefer rules that match the current code over aspirational style rules. If a local `AGENTS.md` conflicts with the code, verify the code before propagating the rule.
 
 ## ANTI-PATTERNS (THIS PROJECT)
@@ -170,6 +186,7 @@ compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
 - CUDA kernel or memory-layout changes: run `make`, then prefer a targeted inference smoke test; use `compute-sanitizer --tool memcheck` for suspicious memory issues.
 - CLI / audio-loading changes: test one raw PCM input and one `ffmpeg`-decoded input path if the change touched `src/main.c`.
 - Header ABI changes: verify both C callers in `src/` and CUDA callers in `cuda/` still compile; dual-ABI mismatches are a common failure mode here.
+- Audio I/O changes: test both `.wav` and raw `.bin` PCM paths through `load_audio_file`.
 
 ## NOTES
 
@@ -179,3 +196,5 @@ compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
 - Model requires ~644MB FP4 safetensors → ~2.5GB bf16 after dequant (fits 16GB VRAM)
 - Encoder handles up to 1500 tokens (30s audio → 3000 mel → conv stride 2)
 - Max decoder sequence: 19 (text prompt) + audio_tokens + 500 (max_new_tokens)
+- `.wav` files decoded natively via `dr_wav` (mono 16 kHz required); `.bin` treated as raw float32 PCM
+- No CI/CD pipeline — all builds and tests are manual/local

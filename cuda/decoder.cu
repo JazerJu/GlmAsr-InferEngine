@@ -1183,6 +1183,8 @@ void decoder_decode_step_batched(
     size_t hidden_bytes;
     int64_t *h_slot_mapping = NULL;
     int *h_total_seq_lens = NULL;
+    __nv_bfloat16 *query_batch_base = NULL;
+    int query_batch_contiguous = 1;
     char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     if (num_seqs <= 0) {
@@ -1206,6 +1208,8 @@ void decoder_decode_step_batched(
     ensure_batched_buffers(num_seqs, pool->max_blocks_per_seq,
                            hidden_dim, ffn_dim, kv_hidden);
 
+    query_batch_base = (__nv_bfloat16 *)query_ptrs[0];
+
     for (int seq = 0; seq < num_seqs; seq++) {
         int cached_len = h_seq_lens[seq];
         int logical_block;
@@ -1223,16 +1227,27 @@ void decoder_decode_step_batched(
         h_slot_mapping[seq] = (int64_t)bts[seq].h_table[logical_block] * (int64_t)pool->block_size +
                               (int64_t)(cached_len % pool->block_size);
         h_total_seq_lens[seq] = cached_len + 1;
-
-        CUDA_CHECK(cudaMemcpy(bd_hidden_batch + (size_t)seq * hidden_dim,
-                              query_ptrs[seq],
-                              (size_t)hidden_dim * sizeof(__nv_bfloat16),
-                              cudaMemcpyDeviceToDevice));
+        if (query_batch_contiguous &&
+            ((__nv_bfloat16 *)query_ptrs[seq] != query_batch_base + (size_t)seq * hidden_dim)) {
+            query_batch_contiguous = 0;
+        }
 
         table_row = seq_indices ? seq_indices[seq] : bts[seq].seq_idx;
         CHECK(table_row >= 0 && table_row < pool->max_seqs,
               "decoder_decode_step_batched: invalid seq index %d for batch row %d",
               table_row, seq);
+    }
+
+    if (query_batch_contiguous) {
+        CUDA_CHECK(cudaMemcpy(bd_hidden_batch, query_batch_base,
+                              hidden_bytes, cudaMemcpyDeviceToDevice));
+    } else {
+        for (int seq = 0; seq < num_seqs; seq++) {
+            CUDA_CHECK(cudaMemcpy(bd_hidden_batch + (size_t)seq * hidden_dim,
+                                  query_ptrs[seq],
+                                  (size_t)hidden_dim * sizeof(__nv_bfloat16),
+                                  cudaMemcpyDeviceToDevice));
+        }
     }
 
     /* Copy block tables from pool to batched buffer */

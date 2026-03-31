@@ -59,8 +59,10 @@ __device__ __forceinline__ float fp8_to_float_e4m3(uint8_t x) {
 }
 
 static __nv_bfloat16 *d_lm_head_logits = NULL;
+static float *d_lm_head_logits_f32 = NULL;
 static int *d_lm_head_tokens = NULL;
 static size_t lm_head_logits_capacity = 0;
+static size_t lm_head_logits_f32_capacity = 0;
 static int lm_head_token_capacity = 0;
 
 static void ensure_lm_head_buffers(int rows, int vocab_size) {
@@ -87,6 +89,33 @@ static void ensure_lm_head_buffers(int rows, int vocab_size) {
         }
         CUDA_CHECK(cudaMalloc(&d_lm_head_tokens, (size_t) rows * sizeof(*d_lm_head_tokens)));
         lm_head_token_capacity = rows;
+    }
+}
+
+static void ensure_lm_head_single_buffers(int vocab_size) {
+    size_t needed_logits;
+
+    if (vocab_size <= 0) {
+        return;
+    }
+
+    needed_logits = (size_t) vocab_size;
+    if (needed_logits > lm_head_logits_f32_capacity) {
+        if (d_lm_head_logits_f32 != NULL) {
+            CUDA_CHECK(cudaFree(d_lm_head_logits_f32));
+            d_lm_head_logits_f32 = NULL;
+        }
+        CUDA_CHECK(cudaMalloc(&d_lm_head_logits_f32, needed_logits * sizeof(*d_lm_head_logits_f32)));
+        lm_head_logits_f32_capacity = needed_logits;
+    }
+
+    if (lm_head_token_capacity < 1) {
+        if (d_lm_head_tokens != NULL) {
+            CUDA_CHECK(cudaFree(d_lm_head_tokens));
+            d_lm_head_tokens = NULL;
+        }
+        CUDA_CHECK(cudaMalloc(&d_lm_head_tokens, sizeof(*d_lm_head_tokens)));
+        lm_head_token_capacity = 1;
     }
 }
 
@@ -670,19 +699,37 @@ __global__ void compute_logits_kernel(
     }
 }
 
-// Find argmax kernel
-__global__ void find_argmax_kernel(const float *logits, int *out_token, int vocab_size) {
-    float max_val = -1e20f;
-    int max_idx = 0;
-    
-    for (int i = 0; i < vocab_size; i++) {
-        if (logits[i] > max_val) {
-            max_val = logits[i];
-            max_idx = i;
+// Find argmax kernel for float logits
+__global__ void find_argmax_f32_kernel(const float *logits, int *out_token, int vocab_size) {
+    __shared__ float sh_max[256];
+    __shared__ int sh_idx[256];
+    int tid = threadIdx.x;
+    float best_val = -1e20f;
+    int best_idx = 0;
+
+    for (int i = tid; i < vocab_size; i += blockDim.x) {
+        float val = logits[i];
+        if (val > best_val) {
+            best_val = val;
+            best_idx = i;
         }
     }
-    
-    *out_token = max_idx;
+
+    sh_max[tid] = best_val;
+    sh_idx[tid] = best_idx;
+    __syncthreads();
+
+    for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+        if (tid < offset && sh_max[tid + offset] > sh_max[tid]) {
+            sh_max[tid] = sh_max[tid + offset];
+            sh_idx[tid] = sh_idx[tid + offset];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        *out_token = sh_idx[0];
+    }
 }
 
 __global__ void find_argmax_bf16_batched_kernel(const __nv_bfloat16 *logits,
@@ -729,23 +776,16 @@ __global__ void find_argmax_bf16_batched_kernel(const __nv_bfloat16 *logits,
 void lm_head_argmax(const __nv_bfloat16 *hidden,
                     const __nv_bfloat16 *lm_weight,
                     int dim, int vocab_size, int *out_token) {
-    float *d_logits;
-    CUDA_CHECK(cudaMalloc(&d_logits, vocab_size * sizeof(float)));
+    ensure_lm_head_single_buffers(vocab_size);
 
     /* 32 threads per block = one warp, so the warp-shuffle reduction is correct.
      * Each thread accumulates dim/32 elements then the warp reduces to thread 0. */
-    compute_logits_kernel<<<vocab_size, 32>>>(d_logits, hidden, lm_weight, dim, vocab_size);
+    compute_logits_kernel<<<vocab_size, 32>>>(d_lm_head_logits_f32, hidden, lm_weight, dim, vocab_size);
     CUDA_CHECK(cudaGetLastError());
 
-    /* out_token is a CPU pointer; write to a GPU buffer then copy back */
-    int *d_out;
-    CUDA_CHECK(cudaMalloc(&d_out, sizeof(int)));
-    find_argmax_kernel<<<1, 1>>>(d_logits, d_out, vocab_size);
+    find_argmax_f32_kernel<<<1, 256>>>(d_lm_head_logits_f32, d_lm_head_tokens, vocab_size);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpy(out_token, d_out, sizeof(int), cudaMemcpyDeviceToHost));
-
-    CUDA_CHECK(cudaFree(d_logits));
-    CUDA_CHECK(cudaFree(d_out));
+    CUDA_CHECK(cudaMemcpy(out_token, d_lm_head_tokens, sizeof(int), cudaMemcpyDeviceToHost));
 }
 
 void lm_head_argmax_batched(cublasHandle_t handle,
@@ -771,11 +811,16 @@ void lm_head_cleanup(void) {
         CUDA_CHECK(cudaFree(d_lm_head_logits));
         d_lm_head_logits = NULL;
     }
+    if (d_lm_head_logits_f32 != NULL) {
+        CUDA_CHECK(cudaFree(d_lm_head_logits_f32));
+        d_lm_head_logits_f32 = NULL;
+    }
     if (d_lm_head_tokens != NULL) {
         CUDA_CHECK(cudaFree(d_lm_head_tokens));
         d_lm_head_tokens = NULL;
     }
     lm_head_logits_capacity = 0;
+    lm_head_logits_f32_capacity = 0;
     lm_head_token_capacity = 0;
 }
 

@@ -264,11 +264,59 @@ static void engine_profile_report(Engine *eng, const char *scope) {
             engine_ns_to_ms(eng->profile.prefill_ns_total),
             engine_ns_to_ms(eng->profile.prefill_ns_max));
     fprintf(stderr,
+            "  prefill_audio_encode total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_audio_encode_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_audio_encode_ns_max));
+    fprintf(stderr,
+            "  prefill_prompt_build total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_prompt_build_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_prompt_build_ns_max));
+    fprintf(stderr,
+            "  prefill_prepare total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_prepare_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_prepare_ns_max));
+    fprintf(stderr,
+            "  prefill_block_alloc total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_block_alloc_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_block_alloc_ns_max));
+    fprintf(stderr,
+            "  prefill_embed total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_embed_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_embed_ns_max));
+    fprintf(stderr,
+            "  prefill_audio_copy total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_audio_copy_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_audio_copy_ns_max));
+    fprintf(stderr,
+            "  prefill_kernel total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_kernel_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_kernel_ns_max));
+    fprintf(stderr,
+            "  prefill_sample total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.prefill_sample_ns_total),
+            engine_ns_to_ms(eng->profile.prefill_sample_ns_max));
+    fprintf(stderr,
             "  decode batches=%" PRIu64 " tokens=%" PRIu64 " total_ms=%.3f max_ms=%.3f\n",
             eng->profile.decode_batches,
             eng->profile.decode_tokens,
             engine_ns_to_ms(eng->profile.decode_ns_total),
             engine_ns_to_ms(eng->profile.decode_ns_max));
+    fprintf(stderr,
+            "  decode_prepare total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.decode_prepare_ns_total),
+            engine_ns_to_ms(eng->profile.decode_prepare_ns_max));
+    fprintf(stderr,
+            "  decode_h2d total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.decode_h2d_ns_total),
+            engine_ns_to_ms(eng->profile.decode_h2d_ns_max));
+    fprintf(stderr,
+            "  decode_kernel total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.decode_kernel_ns_total),
+            engine_ns_to_ms(eng->profile.decode_kernel_ns_max));
+    fprintf(stderr,
+            "  decode_sample total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(eng->profile.decode_sample_ns_total),
+            engine_ns_to_ms(eng->profile.decode_sample_ns_max));
     fprintf(stderr,
             "  scheduler peaks waiting=%d running=%d free_blocks_low_water=%d/%d\n",
             eng->profile.waiting_peak,
@@ -350,6 +398,17 @@ static void engine_alloc_workspace(Engine *eng) {
 
     err = cudaMalloc((void**)&eng->ws_d_sr_seq_lens, sizeof(int));
     CHECK(err == cudaSuccess, "ws_d_sr_seq_lens alloc failed: %s", cudaGetErrorString(err));
+
+    eng->h_decode_prev_ids = malloc((size_t)eng->max_seqs * sizeof(int));
+    CHECK(eng->h_decode_prev_ids != NULL, "h_decode_prev_ids alloc failed");
+    eng->h_decode_seq_lens = malloc((size_t)eng->max_seqs * sizeof(int));
+    CHECK(eng->h_decode_seq_lens != NULL, "h_decode_seq_lens alloc failed");
+    eng->h_decode_seq_indices = malloc((size_t)eng->max_seqs * sizeof(int));
+    CHECK(eng->h_decode_seq_indices != NULL, "h_decode_seq_indices alloc failed");
+    eng->h_decode_query_ptrs = malloc((size_t)eng->max_seqs * sizeof(bf16_t *));
+    CHECK(eng->h_decode_query_ptrs != NULL, "h_decode_query_ptrs alloc failed");
+    eng->h_decode_batch_bts = malloc((size_t)eng->max_seqs * sizeof(BlockTable));
+    CHECK(eng->h_decode_batch_bts != NULL, "h_decode_batch_bts alloc failed");
 }
 
 static void engine_free_workspace(Engine *eng) {
@@ -368,6 +427,11 @@ static void engine_free_workspace(Engine *eng) {
     if (eng->ws_d_embed) { cudaFree(eng->ws_d_embed); eng->ws_d_embed = NULL; }
     if (eng->ws_d_single_id) { cudaFree(eng->ws_d_single_id); eng->ws_d_single_id = NULL; }
     if (eng->ws_d_sr_seq_lens) { cudaFree(eng->ws_d_sr_seq_lens); eng->ws_d_sr_seq_lens = NULL; }
+    free(eng->h_decode_prev_ids); eng->h_decode_prev_ids = NULL;
+    free(eng->h_decode_seq_lens); eng->h_decode_seq_lens = NULL;
+    free(eng->h_decode_seq_indices); eng->h_decode_seq_indices = NULL;
+    free(eng->h_decode_query_ptrs); eng->h_decode_query_ptrs = NULL;
+    free(eng->h_decode_batch_bts); eng->h_decode_batch_bts = NULL;
     lm_head_cleanup();
     mel_cleanup();
     encoder_cleanup();
@@ -675,20 +739,37 @@ static int materialize_sequence_prompt(Engine *eng, Sequence *seq) {
     int actual_audio_tokens;
     int *prompt_ids;
     int total_seq;
+    uint64_t start_ns;
+    uint64_t elapsed_ns;
 
     if (eng == NULL || seq == NULL || seq->prompt_token_ids != NULL) {
         return 0;
     }
 
     cfg = &eng->model->cfg;
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     audio_embeds = encode_audio(eng, seq->pcm, seq->num_samples, &actual_audio_tokens);
     if (audio_embeds == NULL) {
         return -1;
     }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_audio_encode_ns_total,
+                                       &eng->profile.prefill_audio_encode_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     if (build_prompt_input_ids(cfg, actual_audio_tokens, &prompt_ids, &total_seq) != 0) {
         engine_profile_note_audio_free(eng, engine_audio_embed_bytes(cfg, actual_audio_tokens));
         cudaFree(audio_embeds);
         return -1;
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_prompt_build_ns_total,
+                                       &eng->profile.prefill_prompt_build_ns_max);
     }
 
     seq_set_prompt(seq, prompt_ids, total_seq, actual_audio_tokens, audio_embeds);
@@ -733,40 +814,108 @@ static int prefill_sequence(Engine *eng,
     int total_seq;
     int needed_blocks;
     int first_token = 0;
+    int prefix_tokens;
+    int suffix_tokens;
+    uint64_t start_ns;
+    uint64_t elapsed_ns;
+    uint64_t block_alloc_ns = 0;
+    uint64_t embed_ns = 0;
+    uint64_t audio_copy_ns = 0;
 
     decoder_cleanup();
 
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     if (materialize_sequence_prompt(eng, seq) != 0) {
         return -1;
     }
 
     total_seq = seq->num_prompt_tokens;
     needed_blocks = (total_seq + m->kv_pool->block_size - 1) / m->kv_pool->block_size;
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     while (seq->bt.num_blocks < needed_blocks) {
         if (engine_append_block(eng, seq) != 0) {
             return -1;
         }
     }
-
-    cudaMemcpy(eng->ws_d_pf_ids, seq->prompt_token_ids,
-               (size_t)total_seq * sizeof(int), cudaMemcpyHostToDevice);
-
-    embedding_lookup(eng->ws_d_pf_input, (const bf16_t *)embed_tokens->data,
-                     eng->ws_d_pf_ids, total_seq, cfg->dec_hidden);
-
-    for (int i = 0; i < seq->num_audio_tokens; i++) {
-        cudaMemcpy(eng->ws_d_pf_input + (size_t)(3 + i) * cfg->dec_hidden,
-                   seq->audio_embeds + (size_t)i * cfg->dec_hidden,
-                   (size_t)cfg->dec_hidden * sizeof(bf16_t),
-                   cudaMemcpyDeviceToDevice);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        block_alloc_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_block_alloc_ns_total,
+                                       &eng->profile.prefill_block_alloc_ns_max);
     }
 
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    cudaMemcpy(eng->ws_d_pf_ids, seq->prompt_token_ids,
+               (size_t)total_seq * sizeof(int), cudaMemcpyHostToDevice);
+    prefix_tokens = 3;
+    suffix_tokens = total_seq - prefix_tokens - seq->num_audio_tokens;
+    if (prefix_tokens > 0) {
+        embedding_lookup(eng->ws_d_pf_input,
+                         (const bf16_t *)embed_tokens->data,
+                         eng->ws_d_pf_ids,
+                         prefix_tokens,
+                         cfg->dec_hidden);
+    }
+    if (suffix_tokens > 0) {
+        embedding_lookup(eng->ws_d_pf_input + (size_t)(prefix_tokens + seq->num_audio_tokens) * cfg->dec_hidden,
+                         (const bf16_t *)embed_tokens->data,
+                         eng->ws_d_pf_ids + prefix_tokens + seq->num_audio_tokens,
+                         suffix_tokens,
+                         cfg->dec_hidden);
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        embed_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_embed_ns_total,
+                                       &eng->profile.prefill_embed_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    if (seq->num_audio_tokens > 0) {
+        cudaError_t err;
+        err = cudaMemcpy(eng->ws_d_pf_input + (size_t)3 * cfg->dec_hidden,
+                         seq->audio_embeds,
+                         (size_t)seq->num_audio_tokens * (size_t)cfg->dec_hidden * sizeof(bf16_t),
+                         cudaMemcpyDeviceToDevice);
+        CHECK(err == cudaSuccess, "prefill audio embed copy failed: %s", cudaGetErrorString(err));
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        audio_copy_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_audio_copy_ns_total,
+                                       &eng->profile.prefill_audio_copy_ns_max);
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = block_alloc_ns + embed_ns + audio_copy_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_prepare_ns_total,
+                                       &eng->profile.prefill_prepare_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     decoder_prefill_paged(handle, ws, eng->ws_d_pf_input, total_seq,
                           m->kv_pool, &seq->bt,
                           (bf16_t *)m->dequant_buf.data, cfg);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_kernel_ns_total,
+                                       &eng->profile.prefill_kernel_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     lm_head_argmax(eng->ws_d_pf_input + (size_t)(total_seq - 1) * cfg->dec_hidden,
                    (const bf16_t *)lm_head_w->data,
                    cfg->dec_hidden, cfg->vocab_size, &first_token);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_sample_ns_total,
+                                       &eng->profile.prefill_sample_ns_max);
+    }
 
     seq->total_seq_len = total_seq;
     seq->generated_ids[0] = first_token;
@@ -882,24 +1031,28 @@ static int decode_batch(Engine *eng,
     ModelConfig *cfg = &m->cfg;
     WeightStore *ws = &m->ws;
     int num_seqs = sr->num_seqs;
-    int *h_prev_ids = NULL;
-    int *h_seq_lens = NULL;
-    int *seq_indices = NULL;
-    bf16_t **query_ptrs = NULL;
-    BlockTable *batch_bts = NULL;
+    int *h_prev_ids;
+    int *h_seq_lens;
+    int *seq_indices;
+    bf16_t **query_ptrs;
+    BlockTable *batch_bts;
+    uint64_t start_ns;
+    uint64_t elapsed_ns;
+    cudaError_t err;
 
     if (num_seqs <= 0) {
         return 0;
     }
 
-    h_prev_ids = malloc((size_t)num_seqs * sizeof(int));
-    h_seq_lens = malloc((size_t)num_seqs * sizeof(int));
-    seq_indices = malloc((size_t)num_seqs * sizeof(int));
-    query_ptrs = malloc((size_t)num_seqs * sizeof(bf16_t *));
-    batch_bts = malloc((size_t)num_seqs * sizeof(BlockTable));
+    h_prev_ids = eng->h_decode_prev_ids;
+    h_seq_lens = eng->h_decode_seq_lens;
+    seq_indices = eng->h_decode_seq_indices;
+    query_ptrs = eng->h_decode_query_ptrs;
+    batch_bts = eng->h_decode_batch_bts;
     CHECK(h_prev_ids && h_seq_lens && seq_indices && query_ptrs && batch_bts,
-          "Failed to allocate decode batch metadata");
+          "Decode batch metadata buffers are not initialized");
 
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     for (int i = 0; i < num_seqs; i++) {
         Sequence *seq = sr->seqs[i];
         h_prev_ids[i] = seq->generated_ids[seq->n_generated - 1];
@@ -907,27 +1060,57 @@ static int decode_batch(Engine *eng,
         seq_indices[i] = seq->seq_idx;
         batch_bts[i] = seq->bt;
     }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.decode_prepare_ns_total,
+                                       &eng->profile.decode_prepare_ns_max);
+    }
 
-    cudaMemcpy(eng->ws_d_prev_ids, h_prev_ids, (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice);
-    cudaMemcpy(eng->ws_d_seq_lens, h_seq_lens, (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice);
-
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    err = cudaMemcpy(eng->ws_d_prev_ids, h_prev_ids,
+                     (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice);
+    CHECK(err == cudaSuccess, "decode prev_ids copy failed: %s", cudaGetErrorString(err));
+    err = cudaMemcpy(eng->ws_d_seq_lens, h_seq_lens,
+                     (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice);
+    CHECK(err == cudaSuccess, "decode seq_lens copy failed: %s", cudaGetErrorString(err));
     embedding_lookup(eng->ws_d_batch_q, (const bf16_t *)embed_tokens->data,
                      eng->ws_d_prev_ids, num_seqs, cfg->dec_hidden);
     for (int i = 0; i < num_seqs; i++) {
         query_ptrs[i] = eng->ws_d_batch_q + (size_t)i * cfg->dec_hidden;
     }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.decode_h2d_ns_total,
+                                       &eng->profile.decode_h2d_ns_max);
+    }
 
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     decoder_decode_step_batched(handle, ws, query_ptrs,
                                 m->kv_pool, batch_bts,
                                 eng->ws_d_seq_lens, h_seq_lens,
                                 num_seqs, seq_indices,
                                 (bf16_t *)m->dequant_buf.data, cfg);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.decode_kernel_ns_total,
+                                       &eng->profile.decode_kernel_ns_max);
+    }
 
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     lm_head_argmax_batched(handle,
                            (const bf16_t *) eng->ws_d_batch_q,
                            (const bf16_t *) lm_head_w->data,
                            num_seqs, cfg->dec_hidden, cfg->vocab_size,
                            h_prev_ids);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.decode_sample_ns_total,
+                                       &eng->profile.decode_sample_ns_max);
+    }
 
     for (int i = 0; i < num_seqs; i++) {
         Sequence *seq = sr->seqs[i];
@@ -939,12 +1122,6 @@ static int decode_batch(Engine *eng,
             seq->eos_reason = 2;
         }
     }
-
-    free(h_prev_ids);
-    free(h_seq_lens);
-    free(seq_indices);
-    free(query_ptrs);
-    free(batch_bts);
 
     return 0;
 }

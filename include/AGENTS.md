@@ -15,6 +15,7 @@ C ABI headers exposing CUDA engine types and functions to `.c` source files, plu
 - `kv_pool.h` , `KVPool` and `BlockTable` structs, block alloc/free and slot mapping.
 - `tokenizer.h` , `Tokenizer` struct, load and decode API.
 - `safetensors.h` , safetensors loader, header parse plus mmap-backed data access.
+- `audio_io.h` , audio file loading: `load_pcm_f32_file` (raw .bin), `load_wav_file` (via dr_wav), `load_audio_file` (dispatcher by extension).
 
 ## WHERE TO LOOK
 
@@ -22,6 +23,7 @@ C ABI headers exposing CUDA engine types and functions to `.c` source files, plu
 - Expose a new CUDA function to C in `cuda_kernels.h`, keep bf16 as `uint16_t*` and handles as `void*`.
 - Add engine-level state in `engine.h`, keep orchestration-facing fields there instead of leaking model internals.
 - Add scheduler fields in `scheduler.h`, next to `StepType` and `ScheduleResult` flow control types.
+- Add audio format support in `audio_io.h`, currently supports raw PCM `.bin` and `.wav` (mono 16 kHz).
 
 ## CONVENTIONS
 
