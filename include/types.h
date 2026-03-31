@@ -103,6 +103,19 @@ typedef struct {
     uint64_t peak_bytes;
 } ScratchProfileStats;
 
+typedef struct {
+    uint64_t qkv_ns_total;
+    uint64_t qkv_ns_max;
+    uint64_t cache_ns_total;
+    uint64_t cache_ns_max;
+    uint64_t attn_ns_total;
+    uint64_t attn_ns_max;
+    uint64_t o_proj_ns_total;
+    uint64_t o_proj_ns_max;
+    uint64_t mlp_ns_total;
+    uint64_t mlp_ns_max;
+} DecodeKernelProfileStats;
+
 /* Lookup weight by name. Returns NULL if not found. */
 static inline Tensor *ws_get(WeightStore *ws, const char *name) {
     for (int i = 0; i < ws->count; i++) {

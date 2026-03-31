@@ -119,68 +119,61 @@ __global__ void paged_decode_attention_kernel(
 
     __shared__ float shared_score;
 
-    float max_score = NEG_INF_F;
-    for (int token_idx = 0; token_idx < seq_len; token_idx++) {
-        int logical_block = token_idx / block_size;
-        int token_offset = token_idx % block_size;
-        int physical_block = block_table[logical_block];
-
-        float partial = 0.0f;
-        if (physical_block >= 0) {
-            for (int d = tid; d < head_dim; d += blockDim.x) {
-                size_t cache_idx = paged_kv_offset(physical_block, token_offset, kv_head, d,
-                                                   block_size, num_kv_heads, head_dim);
-                float qv = __bfloat162float(q_ptr[d]);
-                float kv = __bfloat162float(key_cache[cache_idx]);
-                partial += qv * kv;
-            }
-        }
-
-        float score = block_reduce_sum(partial) * scale;
-        if (tid == 0) {
-            shared_score = (physical_block >= 0) ? score : NEG_INF_F;
-        }
-        __syncthreads();
-        max_score = fmaxf(max_score, shared_score);
-        __syncthreads();
-    }
-
+    float running_max = NEG_INF_F;
+    float running_sum = 0.0f;
     float acc = 0.0f;
-    float sum_exp = 0.0f;
-    for (int token_idx = 0; token_idx < seq_len; token_idx++) {
-        int logical_block = token_idx / block_size;
-        int token_offset = token_idx % block_size;
+    int num_blocks = (seq_len + block_size - 1) / block_size;
+
+    for (int logical_block = 0; logical_block < num_blocks; logical_block++) {
         int physical_block = block_table[logical_block];
+        int block_token_base = logical_block * block_size;
+        int block_token_count = seq_len - block_token_base;
+        if (block_token_count > block_size) {
+            block_token_count = block_size;
+        }
 
-        float partial = 0.0f;
-        if (physical_block >= 0) {
-            for (int d = tid; d < head_dim; d += blockDim.x) {
-                size_t cache_idx = paged_kv_offset(physical_block, token_offset, kv_head, d,
-                                                   block_size, num_kv_heads, head_dim);
-                float qv = __bfloat162float(q_ptr[d]);
-                float kv = __bfloat162float(key_cache[cache_idx]);
-                partial += qv * kv;
+        for (int token_offset = 0; token_offset < block_token_count; token_offset++) {
+            float partial = 0.0f;
+            if (physical_block >= 0) {
+                for (int d = tid; d < head_dim; d += blockDim.x) {
+                    size_t cache_idx = paged_kv_offset(physical_block, token_offset, kv_head, d,
+                                                       block_size, num_kv_heads, head_dim);
+                    float qv = __bfloat162float(q_ptr[d]);
+                    float kv = __bfloat162float(key_cache[cache_idx]);
+                    partial += qv * kv;
+                }
             }
-        }
 
-        float score = block_reduce_sum(partial) * scale;
-        if (tid == 0) {
-            float shifted = (physical_block >= 0) ? (score - max_score) : NEG_INF_F;
-            shared_score = expf(shifted);
-            sum_exp += shared_score;
-        }
-        __syncthreads();
+            float score = block_reduce_sum(partial) * scale;
+            if (tid == 0) {
+                shared_score = (physical_block >= 0) ? score : NEG_INF_F;
+            }
+            __syncthreads();
 
-        if (physical_block >= 0 && tid < head_dim) {
-            size_t value_idx = paged_kv_offset(physical_block, token_offset, kv_head, tid,
-                                               block_size, num_kv_heads, head_dim);
-            acc += shared_score * __bfloat162float(value_cache[value_idx]);
+            {
+                float score_val = shared_score;
+                float new_max = fmaxf(running_max, score_val);
+                float prev_scale = (running_max == NEG_INF_F) ? 0.0f : expf(running_max - new_max);
+                float score_scale = (score_val == NEG_INF_F) ? 0.0f : expf(score_val - new_max);
+
+                if (physical_block >= 0 && tid < head_dim) {
+                    size_t value_idx = paged_kv_offset(physical_block, token_offset, kv_head, tid,
+                                                       block_size, num_kv_heads, head_dim);
+                    float vv = __bfloat162float(value_cache[value_idx]);
+                    acc = acc * prev_scale + score_scale * vv;
+                } else if (tid < head_dim) {
+                    acc *= prev_scale;
+                }
+
+                running_sum = running_sum * prev_scale + score_scale;
+                running_max = new_max;
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     if (tid == 0) {
-        shared_score = sum_exp;
+        shared_score = running_sum;
     }
     __syncthreads();
     float inv_sum = 1.0f / (shared_score + 1e-9f);

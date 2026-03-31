@@ -35,6 +35,7 @@ static __nv_bfloat16 *d_dec_gate_buf  = NULL; /* [token_capacity, ffn_dim]      
 static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [token_capacity, ffn_dim]         */
 static bool dec_buffers_allocated = false;
 static ScratchProfileStats decoder_scratch_stats = {};
+static DecodeKernelProfileStats decoder_decode_kernel_stats = {};
 static int decoder_token_capacity = 0;
 static int decoder_attn_capacity = 0;
 static size_t decoder_q_bytes = 0;
@@ -91,6 +92,37 @@ static void decoder_note_free(size_t bytes)
     } else {
         decoder_scratch_stats.current_bytes = 0;
     }
+}
+
+static int decoder_profile_enabled()
+{
+    static int state = -1;
+    if (state == -1) {
+        const char *env = getenv("GLMASR_PROFILE");
+        state = (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return state;
+}
+
+static void decoder_profile_record_duration(uint64_t elapsed_ns,
+                                            uint64_t *total_ns,
+                                            uint64_t *max_ns)
+{
+    if (total_ns != NULL) {
+        *total_ns += elapsed_ns;
+    }
+    if (max_ns != NULL && elapsed_ns > *max_ns) {
+        *max_ns = elapsed_ns;
+    }
+}
+
+static uint64_t decoder_cuda_event_elapsed_ns(cudaEvent_t start, cudaEvent_t stop)
+{
+    float elapsed_ms = 0.0f;
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    CUDA_CHECK(cudaEventElapsedTime(&elapsed_ms, start, stop));
+    return (uint64_t) llround((double) elapsed_ms * 1000000.0);
 }
 
 static bool prefer_nvfp4_cutlass()
@@ -444,6 +476,19 @@ extern "C" void decoder_scratch_profile_get(ScratchProfileStats *out_stats)
         return;
     }
     *out_stats = decoder_scratch_stats;
+}
+
+extern "C" void decoder_decode_kernel_profile_reset(void)
+{
+    memset(&decoder_decode_kernel_stats, 0, sizeof(decoder_decode_kernel_stats));
+}
+
+extern "C" void decoder_decode_kernel_profile_get(DecodeKernelProfileStats *out_stats)
+{
+    if (out_stats == NULL) {
+        return;
+    }
+    *out_stats = decoder_decode_kernel_stats;
 }
 
 /* ---- helper kernels ---- */
@@ -1378,6 +1423,14 @@ void decoder_decode_step_batched(
     int *h_total_seq_lens = NULL;
     __nv_bfloat16 *query_batch_base = NULL;
     int query_batch_contiguous = 1;
+    int profiling_enabled = decoder_profile_enabled();
+    cudaEvent_t phase_start = NULL;
+    cudaEvent_t phase_stop = NULL;
+    uint64_t qkv_ns_total = 0;
+    uint64_t cache_ns_total = 0;
+    uint64_t attn_ns_total = 0;
+    uint64_t o_proj_ns_total = 0;
+    uint64_t mlp_ns_total = 0;
     char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     if (num_seqs <= 0) {
@@ -1400,6 +1453,11 @@ void decoder_decode_step_batched(
     /* Ensure persistent batched decode buffers are large enough */
     ensure_batched_buffers(num_seqs, pool->max_blocks_per_seq,
                            hidden_dim, ffn_dim, kv_hidden);
+
+    if (profiling_enabled) {
+        CUDA_CHECK(cudaEventCreate(&phase_start));
+        CUDA_CHECK(cudaEventCreate(&phase_stop));
+    }
 
     query_batch_base = (__nv_bfloat16 *)query_ptrs[0];
 
@@ -1472,6 +1530,10 @@ void decoder_decode_step_batched(
         tw = wget(ws, w);
         rmsnorm(bd_hidden_batch, bd_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
 
+        if (profiling_enabled) {
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
+
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
@@ -1495,7 +1557,13 @@ void decoder_decode_step_batched(
             rope_decoder(NULL, bd_batched_k + (size_t)seq * kv_hidden,
                          h_seq_lens[seq], 1, 0, num_kv_heads, head_dim);
         }
+        if (profiling_enabled) {
+            qkv_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+        }
 
+        if (profiling_enabled) {
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.v_proj.weight_scale", layer);
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
@@ -1508,6 +1576,10 @@ void decoder_decode_step_batched(
         reshape_and_cache((uint16_t *)k_base, (uint16_t *)v_base,
                           (const uint16_t *)bd_batched_k, (const uint16_t *)bd_batched_v,
                           bd_slot_mapping, num_seqs, num_kv_heads, head_dim, pool->block_size);
+        if (profiling_enabled) {
+            cache_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         paged_decode_attention((uint16_t *)bd_batched_attn,
                                (const uint16_t *)bd_batched_query,
@@ -1518,6 +1590,10 @@ void decoder_decode_step_batched(
                                num_seqs, num_heads,
                                num_kv_heads, head_dim,
                                pool->block_size, pool->max_blocks_per_seq);
+        if (profiling_enabled) {
+            attn_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
@@ -1526,6 +1602,10 @@ void decoder_decode_step_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, bd_hidden_batch, dequant_buf, bd_batched_attn, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
+        if (profiling_enabled) {
+            o_proj_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         residual_add(bd_hidden_batch, bd_hidden_batch, bd_residual_batch, num_seqs * hidden_dim);
 
@@ -1563,6 +1643,9 @@ void decoder_decode_step_batched(
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, ffn_dim, true);
 
         residual_add(bd_hidden_batch, bd_hidden_batch, bd_residual_batch, num_seqs * hidden_dim);
+        if (profiling_enabled) {
+            mlp_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+        }
     }
 
     {
@@ -1583,6 +1666,25 @@ void decoder_decode_step_batched(
     /* No GPU free — buffers are persistent, reused across decode steps */
     free(h_slot_mapping);
     free(h_total_seq_lens);
+    if (profiling_enabled) {
+        decoder_profile_record_duration(qkv_ns_total,
+                                        &decoder_decode_kernel_stats.qkv_ns_total,
+                                        &decoder_decode_kernel_stats.qkv_ns_max);
+        decoder_profile_record_duration(cache_ns_total,
+                                        &decoder_decode_kernel_stats.cache_ns_total,
+                                        &decoder_decode_kernel_stats.cache_ns_max);
+        decoder_profile_record_duration(attn_ns_total,
+                                        &decoder_decode_kernel_stats.attn_ns_total,
+                                        &decoder_decode_kernel_stats.attn_ns_max);
+        decoder_profile_record_duration(o_proj_ns_total,
+                                        &decoder_decode_kernel_stats.o_proj_ns_total,
+                                        &decoder_decode_kernel_stats.o_proj_ns_max);
+        decoder_profile_record_duration(mlp_ns_total,
+                                        &decoder_decode_kernel_stats.mlp_ns_total,
+                                        &decoder_decode_kernel_stats.mlp_ns_max);
+        CUDA_CHECK(cudaEventDestroy(phase_start));
+        CUDA_CHECK(cudaEventDestroy(phase_stop));
+    }
 }
 
 } /* extern "C" */

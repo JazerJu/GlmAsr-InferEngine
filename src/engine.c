@@ -212,12 +212,14 @@ static void engine_profile_reset(Engine *eng) {
     if (enabled) {
         encoder_scratch_profile_reset();
         decoder_scratch_profile_reset();
+        decoder_decode_kernel_profile_reset();
     }
 }
 
 static void engine_profile_report(Engine *eng, const char *scope) {
     ScratchProfileStats encoder_stats;
     ScratchProfileStats decoder_stats;
+    DecodeKernelProfileStats decode_kernel_stats;
     int total_blocks = 0;
 
     if (!engine_profile_has_data(eng)) {
@@ -226,8 +228,10 @@ static void engine_profile_report(Engine *eng, const char *scope) {
 
     memset(&encoder_stats, 0, sizeof(encoder_stats));
     memset(&decoder_stats, 0, sizeof(decoder_stats));
+    memset(&decode_kernel_stats, 0, sizeof(decode_kernel_stats));
     encoder_scratch_profile_get(&encoder_stats);
     decoder_scratch_profile_get(&decoder_stats);
+    decoder_decode_kernel_profile_get(&decode_kernel_stats);
 
     if (eng->model != NULL && eng->model->kv_pool != NULL) {
         total_blocks = eng->model->kv_pool->num_blocks;
@@ -300,6 +304,26 @@ static void engine_profile_report(Engine *eng, const char *scope) {
             "  decode_kernel total_ms=%.3f max_ms=%.3f\n",
             engine_ns_to_ms(eng->profile.decode_kernel_ns_total),
             engine_ns_to_ms(eng->profile.decode_kernel_ns_max));
+    fprintf(stderr,
+            "  decode_kernel_qkv total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(decode_kernel_stats.qkv_ns_total),
+            engine_ns_to_ms(decode_kernel_stats.qkv_ns_max));
+    fprintf(stderr,
+            "  decode_kernel_cache total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(decode_kernel_stats.cache_ns_total),
+            engine_ns_to_ms(decode_kernel_stats.cache_ns_max));
+    fprintf(stderr,
+            "  decode_kernel_attn total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(decode_kernel_stats.attn_ns_total),
+            engine_ns_to_ms(decode_kernel_stats.attn_ns_max));
+    fprintf(stderr,
+            "  decode_kernel_o_proj total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(decode_kernel_stats.o_proj_ns_total),
+            engine_ns_to_ms(decode_kernel_stats.o_proj_ns_max));
+    fprintf(stderr,
+            "  decode_kernel_mlp total_ms=%.3f max_ms=%.3f\n",
+            engine_ns_to_ms(decode_kernel_stats.mlp_ns_total),
+            engine_ns_to_ms(decode_kernel_stats.mlp_ns_max));
     fprintf(stderr,
             "  decode_sample total_ms=%.3f max_ms=%.3f\n",
             engine_ns_to_ms(eng->profile.decode_sample_ns_total),
