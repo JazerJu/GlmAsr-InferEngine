@@ -259,9 +259,13 @@ static int run_oneshot(int argc, char *argv[]) {
     const char **audio_paths = NULL;
     int num_audio_paths = 0;
     int audio_capacity = 0;
-    Engine eng;
+    Engine *eng = NULL;
 
-    memset(&eng, 0, sizeof(Engine));
+    eng = calloc(1, sizeof(*eng));
+    if (!eng) {
+        fprintf(stderr, "ERROR: Failed to allocate engine\n");
+        return 1;
+    }
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -293,14 +297,16 @@ static int run_oneshot(int argc, char *argv[]) {
         usage(argv[0]);
     }
 
-    if (engine_init(&eng, model_dir) != 0) {
+    if (engine_init(eng, model_dir) != 0) {
         fprintf(stderr, "ERROR: Failed to initialize engine\n");
         free(audio_paths);
+        free(eng);
         return 1;
     }
 
-    if (load_mel_filters(&eng, mel_filters_path) != 0) {
-        engine_free(&eng);
+    if (load_mel_filters(eng, mel_filters_path) != 0) {
+        engine_free(eng);
+        free(eng);
         free(audio_paths);
         return 1;
     }
@@ -315,24 +321,26 @@ static int run_oneshot(int argc, char *argv[]) {
             fprintf(stderr, "ERROR: Failed to allocate multi-audio request state\n");
             free(requests);
             free(texts_by_request);
-            engine_free(&eng);
+            engine_free(eng);
+            free(eng);
             free(audio_paths);
             return 1;
         }
 
         gettimeofday(&t_start, NULL);
 
-        if (process_audio_paths_continuously(&eng, audio_paths, num_audio_paths, requests, texts_by_request) != 0) {
+        if (process_audio_paths_continuously(eng, audio_paths, num_audio_paths, requests, texts_by_request) != 0) {
             free_text_array(texts_by_request, num_audio_paths);
             free(requests);
             free(texts_by_request);
-            engine_free(&eng);
+            engine_free(eng);
+            free(eng);
             free(audio_paths);
             return 1;
         }
 
-        engine_profile_report_run(&eng, "oneshot_run");
-        engine_profile_reset_run(&eng);
+        engine_profile_report_run(eng, "oneshot_run");
+        engine_profile_reset_run(eng);
 
         gettimeofday(&t_end, NULL);
         infer_ms = (t_end.tv_sec - t_start.tv_sec) * 1000.0 +
@@ -350,7 +358,8 @@ static int run_oneshot(int argc, char *argv[]) {
         free(texts_by_request);
     }
 
-    engine_free(&eng);
+    engine_free(eng);
+    free(eng);
     free(audio_paths);
     return 0;
 }
@@ -384,7 +393,7 @@ static char *read_line(void) {
 }
 
 static int run_daemon(void) {
-    Engine eng;
+    Engine *eng = NULL;
     int engine_loaded = 0;
     char *line;
 
@@ -394,7 +403,11 @@ static int run_daemon(void) {
     int batch_count = 0;
     int stored_paths = 0;
 
-    memset(&eng, 0, sizeof(Engine));
+    eng = calloc(1, sizeof(*eng));
+    if (!eng) {
+        fprintf(stderr, "ERROR: Failed to allocate engine\n");
+        return 1;
+    }
 
     /* Flush stdout immediately for line-based protocol */
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -407,11 +420,11 @@ static int run_daemon(void) {
         if (strncmp(line, "LOAD ", 5) == 0) {
             const char *model_dir = line + 5;
             if (engine_loaded) {
-                engine_free(&eng);
-                memset(&eng, 0, sizeof(Engine));
+                engine_free(eng);
+                memset(eng, 0, sizeof(*eng));
                 engine_loaded = 0;
             }
-            if (engine_init(&eng, model_dir) != 0) {
+            if (engine_init(eng, model_dir) != 0) {
                 fprintf(stderr, "ERROR: engine_init failed for %s\n", model_dir);
                 printf("READY\n");
                 continue;
@@ -425,7 +438,7 @@ static int run_daemon(void) {
                 printf("READY\n");
                 continue;
             }
-            if (load_mel_filters(&eng, line + 4) != 0) {
+            if (load_mel_filters(eng, line + 4) != 0) {
                 fprintf(stderr, "ERROR: load_mel_filters failed\n");
                 printf("READY\n");
                 continue;
@@ -499,7 +512,7 @@ static int run_daemon(void) {
 
                 gettimeofday(&t_start, NULL);
 
-                if (process_audio_paths_continuously(&eng, input_paths, batch_count, requests, texts_by_request) != 0) {
+                if (process_audio_paths_continuously(eng, input_paths, batch_count, requests, texts_by_request) != 0) {
                     free_text_array(texts_by_request, batch_count);
                     free(texts_by_request);
                     printf("READY\n");
@@ -507,8 +520,8 @@ static int run_daemon(void) {
                     goto next_cmd;
                 }
 
-                engine_profile_report_run(&eng, "daemon_run");
-                engine_profile_reset_run(&eng);
+                engine_profile_report_run(eng, "daemon_run");
+                engine_profile_reset_run(eng);
 
                 gettimeofday(&t_end, NULL);
                 infer_ms = (t_end.tv_sec - t_start.tv_sec) * 1000.0 +
@@ -545,10 +558,11 @@ next_cmd:
     }
 
     /* Cleanup */
-    if (engine_loaded) engine_free(&eng);
+    if (engine_loaded) engine_free(eng);
     free_path_array(paths, stored_paths);
     free(requests);
     free(paths);
+    free(eng);
 
     return 0;
 }
