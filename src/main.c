@@ -6,124 +6,224 @@
 
 #include "/usr/local/cuda-12.8/include/cuda_runtime.h"
 
-#include "engine.h"
-#include "types.h"
+#include "../include/audio_io.h"
+#include "../include/engine.h"
+#include "../include/types.h"
 
-#define MAIN_MAX_RESULTS 32
+#define MAIN_MAX_RESULTS 64
 #define LINE_BUF_SIZE 4096
-#define MAX_BATCH_SIZE 64
 
 typedef struct {
     char *path;
     int   seq_id;
 } AudioRequest;
 
-/* ------------------------------------------------------------------ */
-/*  Audio loading (unchanged from one-shot mode)                      */
-/* ------------------------------------------------------------------ */
+static char *dup_cstr(const char *src);
 
-static int has_suffix(const char *path, const char *suffix) {
-    size_t n = strlen(path);
-    size_t m = strlen(suffix);
-    return n >= m && strcmp(path + n - m, suffix) == 0;
-}
+static int set_request_text(char **texts_by_request, int index, const char *text) {
+    char *copy = dup_cstr(text);
 
-static int load_pcm_f32(const char *audio_path, float **pcm_out, int *num_samples_out) {
-    FILE *f = fopen(audio_path, "rb");
-    long audio_len;
-    int num_samples;
-    float *pcm;
+    if (!copy) return -1;
 
-    if (!f) {
-        fprintf(stderr, "ERROR: Cannot open audio file: %s\n", audio_path);
-        return -1;
-    }
-
-    fseek(f, 0, SEEK_END);
-    audio_len = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    num_samples = (int)(audio_len / (long)sizeof(float));
-    pcm = malloc((size_t)num_samples * sizeof(float));
-    if (!pcm) {
-        fprintf(stderr, "ERROR: Failed to allocate PCM buffer\n");
-        fclose(f);
-        return -1;
-    }
-
-    if (fread(pcm, sizeof(float), (size_t)num_samples, f) != (size_t)num_samples) {
-        fprintf(stderr, "ERROR: Failed to read PCM data\n");
-        free(pcm);
-        fclose(f);
-        return -1;
-    }
-    fclose(f);
-
-    *pcm_out = pcm;
-    *num_samples_out = num_samples;
+    free(texts_by_request[index]);
+    texts_by_request[index] = copy;
     return 0;
 }
 
-static int decode_audio_with_ffmpeg(const char *audio_path, float **pcm_out, int *num_samples_out) {
-    char cmd[2048];
-    FILE *pipe;
-    float *pcm = NULL;
-    size_t cap = 0;
-    size_t len = 0;
-
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -v error -i \"%s\" -f f32le -ac 1 -ar 16000 -",
-             audio_path);
-    pipe = popen(cmd, "r");
-    if (!pipe) {
-        fprintf(stderr, "ERROR: Failed to start ffmpeg for audio decode\n");
-        return -1;
+static int find_request_index_by_seq_id(const AudioRequest *requests,
+                                        int num_requests,
+                                        int seq_id) {
+    for (int i = 0; i < num_requests; i++) {
+        if (requests[i].seq_id == seq_id) {
+            return i;
+        }
     }
 
-    for (;;) {
-        if (len == cap) {
-            size_t new_cap = cap ? cap * 2 : 65536;
-            float *new_pcm = realloc(pcm, new_cap * sizeof(float));
-            if (!new_pcm) {
-                fprintf(stderr, "ERROR: Failed to grow PCM buffer\n");
-                free(pcm);
-                pclose(pipe);
-                return -1;
-            }
-            pcm = new_pcm;
-            cap = new_cap;
-        }
+    return -1;
+}
 
-        {
-            size_t n = fread(pcm + len, sizeof(float), cap - len, pipe);
-            len += n;
-            if (n == 0) {
-                if (feof(pipe)) break;
-                if (ferror(pipe)) {
-                    fprintf(stderr, "ERROR: Failed while reading decoded audio\n");
-                    free(pcm);
-                    pclose(pipe);
+static char *dup_cstr(const char *src) {
+    size_t len;
+    char *dst;
+
+    if (!src) return NULL;
+
+    len = strlen(src) + 1;
+    dst = malloc(len);
+    if (!dst) return NULL;
+
+    memcpy(dst, src, len);
+    return dst;
+}
+
+static void free_text_array(char **texts, int count) {
+    if (!texts) return;
+
+    for (int i = 0; i < count; i++) {
+        free(texts[i]);
+    }
+}
+
+static void free_path_array(char **paths, int count) {
+    if (!paths) return;
+
+    for (int i = 0; i < count; i++) {
+        free(paths[i]);
+        paths[i] = NULL;
+    }
+}
+
+static int process_audio_paths_continuously(Engine *eng,
+                                            const char **audio_paths,
+                                            int num_audio_paths,
+                                            AudioRequest *requests,
+                                            char **texts_by_request) {
+    int next_request = 0;
+    int active_requests = 0;
+    int completed_requests = 0;
+
+    for (int i = 0; i < num_audio_paths; i++) {
+        requests[i].path = (char *)audio_paths[i];
+        requests[i].seq_id = -1;
+    }
+
+    while (completed_requests < num_audio_paths) {
+        int submitted_any = 0;
+
+        while (next_request < num_audio_paths) {
+            float *pcm = NULL;
+            int num_samples = 0;
+            int seq_id;
+
+            if (load_audio_file(audio_paths[next_request], &pcm, &num_samples) != 0) {
+                fprintf(stderr, "ERROR: Failed to load %s\n", audio_paths[next_request]);
+                if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
+                    fprintf(stderr, "ERROR: Failed to allocate error text\n");
                     return -1;
                 }
+                completed_requests++;
+                next_request++;
+                continue;
+            }
+
+            seq_id = engine_submit(eng, pcm, num_samples);
+            free(pcm);
+
+            if (seq_id < 0) {
+                break;
+            }
+
+            requests[next_request].seq_id = seq_id;
+            next_request++;
+            active_requests++;
+            submitted_any = 1;
+        }
+
+        if (active_requests == 0) {
+            if (next_request < num_audio_paths) {
+                float *pcm = NULL;
+                int num_samples = 0;
+                int seq_id;
+
+                engine_reset_batch(eng);
+
+                if (load_audio_file(audio_paths[next_request], &pcm, &num_samples) != 0) {
+                    fprintf(stderr, "ERROR: Failed to load %s\n", audio_paths[next_request]);
+                    if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
+                        fprintf(stderr, "ERROR: Failed to allocate error text\n");
+                        return -1;
+                    }
+                    completed_requests++;
+                    next_request++;
+                    continue;
+                }
+
+                seq_id = engine_submit(eng, pcm, num_samples);
+                free(pcm);
+
+                if (seq_id < 0) {
+                    fprintf(stderr, "ERROR: Failed to submit %s\n", audio_paths[next_request]);
+                    if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
+                        fprintf(stderr, "ERROR: Failed to allocate error text\n");
+                        return -1;
+                    }
+                    completed_requests++;
+                    next_request++;
+                    continue;
+                }
+
+                requests[next_request].seq_id = seq_id;
+                next_request++;
+                active_requests++;
+                submitted_any = 1;
+            } else {
+                break;
+            }
+        }
+
+        if (active_requests > 0 && (next_request < num_audio_paths || !submitted_any)) {
+            EngineResult results[MAIN_MAX_RESULTS];
+            int n_results = 0;
+            int finished = engine_step(eng, results, &n_results, MAIN_MAX_RESULTS);
+
+            for (int i = 0; i < n_results; i++) {
+                int request_index = find_request_index_by_seq_id(requests, num_audio_paths, results[i].seq_id);
+
+                if (request_index >= 0) {
+                    requests[request_index].seq_id = -1;
+                    free(texts_by_request[request_index]);
+                    texts_by_request[request_index] = results[i].text;
+                    active_requests--;
+                    completed_requests++;
+                } else {
+                    free(results[i].text);
+                }
+            }
+
+            if (finished && active_requests == 0 && next_request < num_audio_paths) {
+                engine_reset_batch(eng);
             }
         }
     }
 
-    if (pclose(pipe) != 0) {
-        fprintf(stderr, "ERROR: ffmpeg decode failed for: %s\n", audio_path);
-        free(pcm);
-        return -1;
+    for (int i = 0; i < num_audio_paths; i++) {
+        if (!texts_by_request[i]) {
+            if (set_request_text(texts_by_request, i, "[ERROR]") != 0) {
+                fprintf(stderr, "ERROR: Failed to allocate fallback error text\n");
+                return -1;
+            }
+        }
     }
 
-    *pcm_out = pcm;
-    *num_samples_out = (int)len;
+    engine_reset_batch(eng);
     return 0;
 }
 
-static int load_audio_file(const char *audio_path, float **pcm_out, int *num_samples_out) {
-    return has_suffix(audio_path, ".mp3")
-               ? decode_audio_with_ffmpeg(audio_path, pcm_out, num_samples_out)
-               : load_pcm_f32(audio_path, pcm_out, num_samples_out);
+static int ensure_request_capacity(AudioRequest **requests,
+                                   char ***paths,
+                                   int *capacity,
+                                   int needed) {
+    AudioRequest *new_requests;
+    char **new_paths;
+
+    if (needed <= *capacity) return 0;
+
+    new_requests = realloc(*requests, (size_t)needed * sizeof(AudioRequest));
+    if (!new_requests) return -1;
+    *requests = new_requests;
+
+    new_paths = realloc(*paths, (size_t)needed * sizeof(char *));
+    if (!new_paths) return -1;
+    *paths = new_paths;
+
+    for (int i = *capacity; i < needed; i++) {
+        (*requests)[i].path = NULL;
+        (*requests)[i].seq_id = -1;
+        (*paths)[i] = NULL;
+    }
+
+    *capacity = needed;
+    return 0;
 }
 
 static int load_mel_filters(Engine *eng, const char *mel_filters_path) {
@@ -237,13 +337,12 @@ static int run_oneshot(int argc, char *argv[]) {
         struct timeval t_start, t_end;
         double infer_ms;
         AudioRequest *requests = calloc((size_t)num_audio_paths, sizeof(AudioRequest));
-        char **texts_by_seq_id = calloc((size_t)eng.max_seqs, sizeof(char *));
-        int submitted = 0;
+        char **texts_by_request = calloc((size_t)num_audio_paths, sizeof(char *));
 
-        if (!requests || !texts_by_seq_id) {
+        if (!requests || !texts_by_request) {
             fprintf(stderr, "ERROR: Failed to allocate multi-audio request state\n");
             free(requests);
-            free(texts_by_seq_id);
+            free(texts_by_request);
             engine_free(&eng);
             free(audio_paths);
             return 1;
@@ -251,53 +350,17 @@ static int run_oneshot(int argc, char *argv[]) {
 
         gettimeofday(&t_start, NULL);
 
-        for (int i = 0; i < num_audio_paths; i++) {
-            float *pcm = NULL;
-            int num_samples = 0;
-            int seq_id;
-
-            if (load_audio_file(audio_paths[i], &pcm, &num_samples) != 0) {
-                for (int j = 0; j < eng.max_seqs; j++) free(texts_by_seq_id[j]);
-                free(requests);
-                free(texts_by_seq_id);
-                engine_free(&eng);
-                free(audio_paths);
-                return 1;
-            }
-
-            seq_id = engine_submit(&eng, pcm, num_samples);
-            free(pcm);
-            if (seq_id < 0) {
-                fprintf(stderr, "ERROR: Failed to submit audio: %s\n", audio_paths[i]);
-                for (int j = 0; j < eng.max_seqs; j++) free(texts_by_seq_id[j]);
-                free(requests);
-                free(texts_by_seq_id);
-                engine_free(&eng);
-                free(audio_paths);
-                return 1;
-            }
-
-            requests[i].path = (char *)audio_paths[i];
-            requests[i].seq_id = seq_id;
-            submitted++;
+        if (process_audio_paths_continuously(&eng, audio_paths, num_audio_paths, requests, texts_by_request) != 0) {
+            free_text_array(texts_by_request, num_audio_paths);
+            free(requests);
+            free(texts_by_request);
+            engine_free(&eng);
+            free(audio_paths);
+            return 1;
         }
 
-        while (submitted > 0) {
-            EngineResult results[MAIN_MAX_RESULTS];
-            int n_results = 0;
-            int finished = engine_step(&eng, results, &n_results, MAIN_MAX_RESULTS);
-
-            for (int i = 0; i < n_results; i++) {
-                if (results[i].seq_id >= 0 && results[i].seq_id < eng.max_seqs) {
-                    texts_by_seq_id[results[i].seq_id] = results[i].text;
-                    submitted--;
-                } else {
-                    free(results[i].text);
-                }
-            }
-
-            if (finished) break;
-        }
+        engine_profile_report_run(&eng, "oneshot_run");
+        engine_profile_reset_run(&eng);
 
         gettimeofday(&t_end, NULL);
         infer_ms = (t_end.tv_sec - t_start.tv_sec) * 1000.0 +
@@ -306,16 +369,13 @@ static int run_oneshot(int argc, char *argv[]) {
                 infer_ms, num_audio_paths, infer_ms / num_audio_paths);
 
         for (int i = 0; i < num_audio_paths; i++) {
-            int seq_id = requests[i].seq_id;
-            const char *text = (seq_id >= 0 && seq_id < eng.max_seqs && texts_by_seq_id[seq_id])
-                                   ? texts_by_seq_id[seq_id]
-                                   : "";
+            const char *text = texts_by_request[i] ? texts_by_request[i] : "[ERROR]";
             printf("%s: %s\n", requests[i].path, text);
         }
 
-        for (int i = 0; i < eng.max_seqs; i++) free(texts_by_seq_id[i]);
+        free_text_array(texts_by_request, num_audio_paths);
         free(requests);
-        free(texts_by_seq_id);
+        free(texts_by_request);
     }
 
     engine_free(&eng);
@@ -356,14 +416,13 @@ static int run_daemon(void) {
     int engine_loaded = 0;
     char *line;
 
-    /* Reusable batch state (avoid per-batch malloc) */
-    AudioRequest requests[MAX_BATCH_SIZE];
-    char *paths[MAX_BATCH_SIZE];
+    AudioRequest *requests = NULL;
+    char **paths = NULL;
+    int batch_capacity = 0;
     int batch_count = 0;
+    int stored_paths = 0;
 
     memset(&eng, 0, sizeof(Engine));
-    memset(requests, 0, sizeof(requests));
-    memset(paths, 0, sizeof(paths));
 
     /* Flush stdout immediately for line-based protocol */
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -403,30 +462,45 @@ static int run_daemon(void) {
 
         } else if (strncmp(line, "BATCH ", 6) == 0) {
             batch_count = atoi(line + 6);
-            if (batch_count <= 0 || batch_count > MAX_BATCH_SIZE) {
-                fprintf(stderr, "ERROR: BATCH count %d out of range [1, %d]\n",
-                        batch_count, MAX_BATCH_SIZE);
+            if (batch_count <= 0) {
+                fprintf(stderr, "ERROR: BATCH count %d out of range [1, inf)\n",
+                        batch_count);
                 batch_count = 0;
                 printf("READY\n");
                 continue;
             }
+
+            if (ensure_request_capacity(&requests, &paths, &batch_capacity, batch_count) != 0) {
+                fprintf(stderr, "ERROR: Failed to grow batch storage to %d items\n", batch_count);
+                batch_count = 0;
+                printf("READY\n");
+                continue;
+            }
+
+            free_path_array(paths, stored_paths);
+            stored_paths = 0;
+
             /* Read exactly batch_count path lines */
             for (int i = 0; i < batch_count; i++) {
                 char *path_line = read_line();
                 if (!path_line) {
                     fprintf(stderr, "ERROR: EOF while reading batch paths\n");
+                    free_path_array(paths, stored_paths);
+                    stored_paths = 0;
                     batch_count = 0;
                     printf("READY\n");
                     goto next_cmd;
                 }
-                if (paths[i]) free(paths[i]);
-                paths[i] = strdup(path_line);
+                paths[i] = dup_cstr(path_line);
                 if (!paths[i]) {
-                    fprintf(stderr, "ERROR: strdup failed\n");
+                    fprintf(stderr, "ERROR: Failed to duplicate path\n");
+                    free_path_array(paths, stored_paths);
+                    stored_paths = 0;
                     batch_count = 0;
                     printf("READY\n");
                     goto next_cmd;
                 }
+                stored_paths++;
             }
             /* batch_count paths stored, waiting for RUN */
             continue;
@@ -441,10 +515,10 @@ static int run_daemon(void) {
             {
                 struct timeval t_start, t_end;
                 double infer_ms;
-                char **texts_by_seq_id = calloc((size_t)eng.max_seqs, sizeof(char *));
-                int submitted = 0;
+                char **texts_by_request = calloc((size_t)batch_count, sizeof(char *));
+                const char **input_paths = (const char **)paths;
 
-                if (!texts_by_seq_id) {
+                if (!texts_by_request) {
                     fprintf(stderr, "ERROR: alloc failed\n");
                     printf("READY\n");
                     batch_count = 0;
@@ -453,50 +527,16 @@ static int run_daemon(void) {
 
                 gettimeofday(&t_start, NULL);
 
-                /* Submit all sequences */
-                for (int i = 0; i < batch_count; i++) {
-                    float *pcm = NULL;
-                    int num_samples = 0;
-                    int seq_id;
-
-                    if (load_audio_file(paths[i], &pcm, &num_samples) != 0) {
-                        fprintf(stderr, "ERROR: Failed to load %s\n", paths[i]);
-                        /* Submit a dummy empty PCM so count stays consistent */
-                        float dummy = 0.0f;
-                        seq_id = engine_submit(&eng, &dummy, 1);
-                        requests[i].path = paths[i];
-                        requests[i].seq_id = seq_id;
-                        if (seq_id >= 0) submitted++;
-                        continue;
-                    }
-
-                    seq_id = engine_submit(&eng, pcm, num_samples);
-                    free(pcm);
-                    if (seq_id < 0) {
-                        fprintf(stderr, "ERROR: Failed to submit %s\n", paths[i]);
-                        continue;
-                    }
-                    requests[i].path = paths[i];
-                    requests[i].seq_id = seq_id;
-                    submitted++;
+                if (process_audio_paths_continuously(&eng, input_paths, batch_count, requests, texts_by_request) != 0) {
+                    free_text_array(texts_by_request, batch_count);
+                    free(texts_by_request);
+                    printf("READY\n");
+                    batch_count = 0;
+                    goto next_cmd;
                 }
 
-                /* Step until all sequences finish */
-                while (submitted > 0) {
-                    EngineResult results[MAIN_MAX_RESULTS];
-                    int n_results = 0;
-                    int finished = engine_step(&eng, results, &n_results, MAIN_MAX_RESULTS);
-
-                    for (int i = 0; i < n_results; i++) {
-                        if (results[i].seq_id >= 0 && results[i].seq_id < eng.max_seqs) {
-                            texts_by_seq_id[results[i].seq_id] = results[i].text;
-                            submitted--;
-                        } else {
-                            free(results[i].text);
-                        }
-                    }
-                    if (finished) break;
-                }
+                engine_profile_report_run(&eng, "daemon_run");
+                engine_profile_reset_run(&eng);
 
                 gettimeofday(&t_end, NULL);
                 infer_ms = (t_end.tv_sec - t_start.tv_sec) * 1000.0 +
@@ -504,10 +544,7 @@ static int run_daemon(void) {
 
                 /* Output results in submission order */
                 for (int i = 0; i < batch_count; i++) {
-                    int seq_id = requests[i].seq_id;
-                    const char *text = (seq_id >= 0 && seq_id < eng.max_seqs && texts_by_seq_id[seq_id])
-                                           ? texts_by_seq_id[seq_id]
-                                           : "[ERROR]";
+                    const char *text = texts_by_request[i] ? texts_by_request[i] : "[ERROR]";
                     printf("%s: %s\n", requests[i].path, text);
                 }
 
@@ -515,12 +552,12 @@ static int run_daemon(void) {
                        infer_ms, batch_count, infer_ms / batch_count);
                 printf("READY\n");
 
-                engine_reset_batch(&eng);
-
-                for (int i = 0; i < eng.max_seqs; i++) free(texts_by_seq_id[i]);
-                free(texts_by_seq_id);
+                free_text_array(texts_by_request, batch_count);
+                free(texts_by_request);
             }
 
+            free_path_array(paths, stored_paths);
+            stored_paths = 0;
             batch_count = 0;
 
         } else if (strcmp(line, "QUIT") == 0) {
@@ -537,9 +574,9 @@ next_cmd:
 
     /* Cleanup */
     if (engine_loaded) engine_free(&eng);
-    for (int i = 0; i < MAX_BATCH_SIZE; i++) {
-        if (paths[i]) free(paths[i]);
-    }
+    free_path_array(paths, stored_paths);
+    free(requests);
+    free(paths);
 
     return 0;
 }

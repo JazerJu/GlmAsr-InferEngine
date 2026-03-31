@@ -3,6 +3,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int scheduler_prefix_tokens(const Sequence *seq) {
+    int prompt_tokens;
+
+    if (seq == NULL) {
+        return 0;
+    }
+
+    prompt_tokens = seq->num_prompt_tokens > 0 ?
+                    seq->num_prompt_tokens : seq->estimated_prompt_tokens;
+    return seq->total_seq_len > prompt_tokens ?
+           seq->total_seq_len : prompt_tokens;
+}
+
 static int scheduler_required_blocks(const Scheduler *sch, const Sequence *seq) {
     int prefix_tokens;
     int remaining_new_tokens;
@@ -11,8 +24,7 @@ static int scheduler_required_blocks(const Scheduler *sch, const Sequence *seq) 
         return 0;
     }
 
-    prefix_tokens = seq->total_seq_len > seq->num_prompt_tokens ?
-                    seq->total_seq_len : seq->num_prompt_tokens;
+    prefix_tokens = scheduler_prefix_tokens(seq);
     remaining_new_tokens = seq->max_new_tokens - seq->n_generated;
     if (remaining_new_tokens < 0) {
         remaining_new_tokens = 0;
@@ -26,8 +38,7 @@ static int scheduler_prefill_tokens(const Sequence *seq) {
         return 0;
     }
 
-    return seq->total_seq_len > seq->num_prompt_tokens ?
-           seq->total_seq_len : seq->num_prompt_tokens;
+    return scheduler_prefix_tokens(seq);
 }
 
 static void scheduler_prepare_block_table(Sequence *seq, KVPool *pool) {
@@ -155,15 +166,12 @@ void scheduler_free(Scheduler *sch) {
     memset(sch, 0, sizeof(*sch));
 }
 
-static int g_next_seq_idx = 0;
-
 void scheduler_add(Scheduler *sch, Sequence *seq) {
     if (sch == NULL || seq == NULL || sch->waiting_len >= sch->max_seqs) {
         return;
     }
 
     seq->status = SEQ_WAITING;
-    seq->seq_idx = g_next_seq_idx++;
     if (seq->estimated_total_blocks > 0) {
         sch->estimated_blocks_in_use += seq->estimated_total_blocks;
     }
@@ -175,7 +183,6 @@ void scheduler_reset(Scheduler *sch) {
     sch->waiting_len = 0;
     sch->running_len = 0;
     sch->estimated_blocks_in_use = 0;
-    g_next_seq_idx = 0;
 }
 
 /*
