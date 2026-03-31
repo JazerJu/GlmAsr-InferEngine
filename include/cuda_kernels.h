@@ -115,12 +115,29 @@ extern void decoder_prefill_paged(void *handle, const void *ws,
                                   uint16_t *dequant_buf,
                                   const void *cfg);
 
+extern void decoder_prefill_paged_batched(void *handle, const void *ws,
+                                          uint16_t *hidden, int total_tokens,
+                                          int num_seqs,
+                                          const int *seq_lens,
+                                          const int *seq_offsets,
+                                          KVPool *pool, BlockTable *bts,
+                                          uint16_t *dequant_buf,
+                                          const void *cfg);
+
 extern void decoder_decode_step_paged(void *handle, const void *ws,
                                       uint16_t *hidden,
                                       KVPool *pool, BlockTable *bt,
                                       int *d_seq_lens, int seq_idx,
                                       uint16_t *dequant_buf,
                                       const void *cfg);
+
+extern void decoder_decode_step_batched(void *handle, const void *ws,
+                                        uint16_t **query_ptrs,
+                                        KVPool *pool, BlockTable *bts,
+                                        int *d_seq_lens, int *h_seq_lens,
+                                        int num_seqs, int *seq_indices,
+                                        uint16_t *dequant_buf,
+                                        const void *cfg);
 
 extern void lm_head_argmax(const uint16_t *hidden,
                            const uint16_t *lm_weight,

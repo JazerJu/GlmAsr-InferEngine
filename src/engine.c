@@ -18,19 +18,6 @@
 #define ENGINE_MAX_SCHED_SEQS 256
 #define ENGINE_MAX_BATCHED_TOKENS 8192
 
-extern void decoder_decode_step_batched(
-    cublasHandle_t handle,
-    const WeightStore *ws,
-    bf16_t **query_ptrs,
-    KVPool *pool,
-    BlockTable *bts,
-    int *d_seq_lens,
-    int *h_seq_lens,
-    int num_seqs,
-    int *seq_indices,
-    bf16_t *dequant_buf,
-    const ModelConfig *cfg);
-
 static int engine_profile_enabled_from_env(void) {
     static int cached = -1;
 
@@ -362,6 +349,7 @@ static void engine_alloc_workspace(Engine *eng) {
     int max_concat = max_frames / 4;
     int max_audio_tokens = max_concat;
     int max_total_seq = 19 + max_audio_tokens + cfg->max_new_tokens;
+    int max_batched_tokens = engine_max_batched_tokens();
     cudaError_t err;
 
     err = cudaMalloc((void**)&eng->ws_d_pcm, (size_t)max_samples * sizeof(float));
@@ -379,9 +367,13 @@ static void engine_alloc_workspace(Engine *eng) {
     err = cudaMalloc((void**)&eng->ws_d_proj1, (size_t)max_concat * cfg->proj_mid * sizeof(bf16_t));
     CHECK(err == cudaSuccess, "ws_d_proj1 alloc failed: %s", cudaGetErrorString(err));
 
-    err = cudaMalloc((void**)&eng->ws_d_pf_ids, (size_t)max_total_seq * sizeof(int));
+    if (max_batched_tokens < max_total_seq) {
+        max_batched_tokens = max_total_seq;
+    }
+
+    err = cudaMalloc((void**)&eng->ws_d_pf_ids, (size_t)max_batched_tokens * sizeof(int));
     CHECK(err == cudaSuccess, "ws_d_pf_ids alloc failed: %s", cudaGetErrorString(err));
-    err = cudaMalloc((void**)&eng->ws_d_pf_input, (size_t)max_total_seq * cfg->dec_hidden * sizeof(bf16_t));
+    err = cudaMalloc((void**)&eng->ws_d_pf_input, (size_t)max_batched_tokens * cfg->dec_hidden * sizeof(bf16_t));
     CHECK(err == cudaSuccess, "ws_d_pf_input alloc failed: %s", cudaGetErrorString(err));
 
     err = cudaMalloc((void**)&eng->ws_d_prev_ids, (size_t)eng->max_seqs * sizeof(int));
@@ -936,6 +928,183 @@ static int prefill_sequence(Engine *eng,
     return 0;
 }
 
+static int prefill_batch(Engine *eng,
+                         ScheduleResult *sr,
+                         const Tensor *embed_tokens,
+                         const Tensor *lm_head_w) {
+    Model *m = eng->model;
+    cublasHandle_t handle = (cublasHandle_t)m->cublas;
+    ModelConfig *cfg = &m->cfg;
+    WeightStore *ws = &m->ws;
+    int *h_prefill_ids = NULL;
+    int *seq_lens = eng->h_decode_seq_lens;
+    int *seq_offsets = eng->h_decode_seq_indices;
+    int *sampled_tokens = eng->h_decode_prev_ids;
+    BlockTable *batch_bts = eng->h_decode_batch_bts;
+    Sequence **prefill_seqs = NULL;
+    int num_prefill = 0;
+    int total_tokens = 0;
+    uint64_t start_ns;
+    uint64_t elapsed_ns;
+    uint64_t block_alloc_ns = 0;
+    uint64_t embed_ns = 0;
+    uint64_t audio_copy_ns = 0;
+    cudaError_t err;
+
+    CHECK(seq_lens && seq_offsets && sampled_tokens && batch_bts,
+          "Prefill batch metadata buffers are not initialized");
+
+    prefill_seqs = (Sequence **) malloc((size_t) sr->num_seqs * sizeof(*prefill_seqs));
+    CHECK(prefill_seqs != NULL, "Failed to allocate prefill sequence scratch");
+
+    decoder_cleanup();
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    for (int i = 0; i < sr->num_seqs; i++) {
+        Sequence *seq = sr->seqs[i];
+        int total_seq;
+        int needed_blocks;
+
+        if (sr->seq_input_lens[i] <= 1) {
+            continue;
+        }
+
+        CHECK(materialize_sequence_prompt(eng, seq) == 0,
+              "materialize_sequence_prompt failed for seq %d", seq->seq_id);
+
+        total_seq = seq->num_prompt_tokens;
+        needed_blocks = (total_seq + m->kv_pool->block_size - 1) / m->kv_pool->block_size;
+        while (seq->bt.num_blocks < needed_blocks) {
+            CHECK(engine_append_block(eng, seq) == 0,
+                  "engine_append_block failed for seq %d", seq->seq_id);
+        }
+
+        prefill_seqs[num_prefill] = seq;
+        seq_offsets[num_prefill] = total_tokens;
+        seq_lens[num_prefill] = total_seq;
+        batch_bts[num_prefill] = seq->bt;
+        total_tokens += total_seq;
+        num_prefill++;
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        block_alloc_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_block_alloc_ns_total,
+                                       &eng->profile.prefill_block_alloc_ns_max);
+    }
+
+    if (num_prefill <= 0) {
+        free(prefill_seqs);
+        return 0;
+    }
+
+    h_prefill_ids = (int *) malloc((size_t) total_tokens * sizeof(*h_prefill_ids));
+    CHECK(h_prefill_ids != NULL, "Failed to allocate host prefill ids");
+
+    for (int i = 0; i < num_prefill; i++) {
+        Sequence *seq = prefill_seqs[i];
+        memcpy(h_prefill_ids + seq_offsets[i],
+               seq->prompt_token_ids,
+               (size_t) seq_lens[i] * sizeof(*h_prefill_ids));
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    err = cudaMemcpy(eng->ws_d_pf_ids, h_prefill_ids,
+                     (size_t) total_tokens * sizeof(*h_prefill_ids),
+                     cudaMemcpyHostToDevice);
+    CHECK(err == cudaSuccess, "prefill batch ids copy failed: %s", cudaGetErrorString(err));
+    embedding_lookup(eng->ws_d_pf_input, (const bf16_t *) embed_tokens->data,
+                     eng->ws_d_pf_ids, total_tokens, cfg->dec_hidden);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        embed_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_embed_ns_total,
+                                       &eng->profile.prefill_embed_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    for (int i = 0; i < num_prefill; i++) {
+        Sequence *seq = prefill_seqs[i];
+        if (seq->num_audio_tokens <= 0) {
+            continue;
+        }
+        err = cudaMemcpy(eng->ws_d_pf_input + (size_t) (seq_offsets[i] + 3) * cfg->dec_hidden,
+                         seq->audio_embeds,
+                         (size_t) seq->num_audio_tokens * (size_t) cfg->dec_hidden * sizeof(bf16_t),
+                         cudaMemcpyDeviceToDevice);
+        CHECK(err == cudaSuccess, "prefill batch audio copy failed: %s", cudaGetErrorString(err));
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        audio_copy_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_audio_copy_ns_total,
+                                       &eng->profile.prefill_audio_copy_ns_max);
+        engine_profile_record_duration(block_alloc_ns + embed_ns + audio_copy_ns,
+                                       &eng->profile.prefill_prepare_ns_total,
+                                       &eng->profile.prefill_prepare_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    decoder_prefill_paged_batched(handle, ws, eng->ws_d_pf_input, total_tokens,
+                                  num_prefill, seq_lens, seq_offsets,
+                                  m->kv_pool, batch_bts,
+                                  (bf16_t *) m->dequant_buf.data, cfg);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_kernel_ns_total,
+                                       &eng->profile.prefill_kernel_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    for (int i = 0; i < num_prefill; i++) {
+        err = cudaMemcpy(eng->ws_d_batch_q + (size_t) i * cfg->dec_hidden,
+                         eng->ws_d_pf_input + (size_t) (seq_offsets[i] + seq_lens[i] - 1) * cfg->dec_hidden,
+                         (size_t) cfg->dec_hidden * sizeof(bf16_t),
+                         cudaMemcpyDeviceToDevice);
+        CHECK(err == cudaSuccess, "prefill batch last-hidden gather failed: %s", cudaGetErrorString(err));
+    }
+    lm_head_argmax_batched(handle,
+                           (const bf16_t *) eng->ws_d_batch_q,
+                           (const bf16_t *) lm_head_w->data,
+                           num_prefill, cfg->dec_hidden, cfg->vocab_size,
+                           sampled_tokens);
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_sample_ns_total,
+                                       &eng->profile.prefill_sample_ns_max);
+    }
+
+    for (int i = 0; i < num_prefill; i++) {
+        Sequence *seq = prefill_seqs[i];
+        int first_token = sampled_tokens[i];
+
+        seq->total_seq_len = seq_lens[i];
+        seq->generated_ids[0] = first_token;
+        seq->n_generated = 1;
+        if (is_eos(first_token, cfg)) {
+            seq->eos_reason = 1;
+        } else if (seq->n_generated >= seq->max_new_tokens) {
+            seq->eos_reason = 2;
+        }
+
+        if (seq->audio_embeds) {
+            cudaFree(seq->audio_embeds);
+            seq->audio_embeds = NULL;
+        }
+        free(seq->prompt_token_ids);
+        seq->prompt_token_ids = NULL;
+    }
+
+    free(h_prefill_ids);
+    free(prefill_seqs);
+    return num_prefill;
+}
+
 /* Forward declaration */
 static int decode_batch(Engine *eng, ScheduleResult *sr,
                         const Tensor *embed_tokens, const Tensor *lm_head_w);
@@ -965,12 +1134,8 @@ static int mixed_batch(Engine *eng,
 
     /* Process prefill sequences first (they need full prompt embedding) */
     start_ns = (eng->profile.enabled && num_prefill > 0) ? engine_now_ns() : 0;
-    for (int i = 0; i < sr->num_seqs; i++) {
-        if (sr->seq_input_lens[i] > 1) {
-            CHECK(prefill_sequence(eng, sr->seqs[i], embed_tokens, lm_head_w) == 0,
-                  "prefill_sequence failed for seq %d", sr->seqs[i]->seq_id);
-        }
-    }
+    CHECK(prefill_batch(eng, sr, embed_tokens, lm_head_w) >= 0,
+          "prefill_batch failed");
     if (eng->profile.enabled && num_prefill > 0) {
         elapsed_ns = engine_now_ns() - start_ns;
         eng->profile.prefill_batches++;

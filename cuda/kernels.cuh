@@ -113,6 +113,15 @@ void decoder_prefill_paged(cublasHandle_t handle, const WeightStore *ws,
                            __nv_bfloat16 *dequant_buf,
                            const ModelConfig *cfg);
 
+void decoder_prefill_paged_batched(cublasHandle_t handle, const WeightStore *ws,
+                                   __nv_bfloat16 *hidden, int total_tokens,
+                                   int num_seqs,
+                                   const int *seq_lens,
+                                   const int *seq_offsets,
+                                   KVPool *pool, BlockTable *bts,
+                                   __nv_bfloat16 *dequant_buf,
+                                   const ModelConfig *cfg);
+
 void decoder_decode_step_paged(cublasHandle_t handle, const WeightStore *ws,
                                 __nv_bfloat16 *hidden,
                                 KVPool *pool, BlockTable *bt,
