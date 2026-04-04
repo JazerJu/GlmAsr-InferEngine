@@ -521,6 +521,34 @@ __global__ void transpose_seq_heads_kernel(
         src[(size_t)s * n_heads * head_dim + h * head_dim + d];
 }
 
+/* Apply RoPE to Q in [seq, heads, head_dim] and write directly to
+ * heads-first layout [heads, seq, head_dim]. */
+__global__ void rope_transpose_q_kernel(
+    __nv_bfloat16 *dst, const __nv_bfloat16 *src,
+    int pos_offset, int seq_len, int n_heads, int head_dim)
+{
+    int half_dim = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * n_heads * half_dim;
+    if (idx >= total) return;
+
+    int s = idx / (n_heads * half_dim);
+    int h = (idx / half_dim) % n_heads;
+    int d = idx % half_dim;
+    float inv_freq = 1.0f / powf(10000.0f, (2.0f * d) / head_dim);
+    float theta = (s + pos_offset) * inv_freq;
+    float cos_t = cosf(theta);
+    float sin_t = sinf(theta);
+
+    const __nv_bfloat16 *src_head = src + (size_t)s * n_heads * head_dim + h * head_dim;
+    __nv_bfloat16 *dst_head = dst + (size_t)h * seq_len * head_dim + s * head_dim;
+    float v0 = __bfloat162float(src_head[d]);
+    float v1 = __bfloat162float(src_head[d + half_dim]);
+
+    dst_head[d] = __float2bfloat16(v0 * cos_t - v1 * sin_t);
+    dst_head[d + half_dim] = __float2bfloat16(v0 * sin_t + v1 * cos_t);
+}
+
 /* Merge [n_heads, seq, head_dim] → [seq, n_heads*head_dim] */
 __global__ void merge_attn_heads_kernel(
     __nv_bfloat16 *dst, const __nv_bfloat16 *src,
@@ -795,13 +823,10 @@ void decoder_prefill(
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
-        /* 3. Apply RoPE to Q in [seq, q_heads, head_dim] */
-        rope_decoder(d_dec_hidden_buf, NULL, 0, seq_len, num_heads, 0, head_dim);
-
-        /* 4. Transpose Q: [seq, q_heads, head_dim] → [q_heads, seq, head_dim] */
-        int total_q = seq_len * num_heads * head_dim;
-        transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
-            d_dec_q_buf, d_dec_hidden_buf, seq_len, num_heads, head_dim);
+        /* 3-4. Fuse Q RoPE + transpose into heads-first layout */
+        int total_q_pairs = seq_len * num_heads * (head_dim / 2);
+        rope_transpose_q_kernel<<<(total_q_pairs+255)/256, 256>>>(
+            d_dec_q_buf, d_dec_hidden_buf, 0, seq_len, num_heads, head_dim);
         CUDA_CHECK(cudaGetLastError());
 
         /* 5. K projection → d_dec_k_buf [seq, kv_hidden] */
@@ -1069,10 +1094,10 @@ void decoder_prefill_paged_batched(
             __nv_bfloat16 *v_base = NULL;
             int total_q = seq_len * num_heads * head_dim;
 
-            rope_decoder(q_seq, k_seq, 0, seq_len, num_heads, num_kv_heads, head_dim);
-            transpose_seq_heads_kernel<<<(total_q + 255) / 256, 256>>>(
-                d_dec_q_buf, q_seq, seq_len, num_heads, head_dim);
+            rope_transpose_q_kernel<<<(total_q + 255) / 256, 256>>>(
+                d_dec_q_buf, q_seq, 0, seq_len, num_heads, head_dim);
             CUDA_CHECK(cudaGetLastError());
+            rope_decoder(NULL, k_seq, 0, seq_len, 0, num_kv_heads, head_dim);
 
             gqa_attention(handle, d_dec_q_buf, k_seq, v_seq, attn_seq_out,
                           seq_len, seq_len, num_heads, num_kv_heads, head_dim,
@@ -1218,10 +1243,9 @@ void decoder_decode_step(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
-        rope_decoder(d_dec_hidden_buf, NULL, cached_len, seq_len, num_heads, 0, head_dim);
-        int total_q = seq_len * num_heads * head_dim;
-        transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
-            d_dec_q_buf, d_dec_hidden_buf, seq_len, num_heads, head_dim);
+        int total_q = seq_len * num_heads * (head_dim / 2);
+        rope_transpose_q_kernel<<<(total_q+255)/256, 256>>>(
+            d_dec_q_buf, d_dec_hidden_buf, cached_len, seq_len, num_heads, head_dim);
         CUDA_CHECK(cudaGetLastError());
 
         /* K proj → d_dec_k_buf, rope */
@@ -1372,10 +1396,9 @@ void decoder_decode_step_paged(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
-        rope_decoder(d_dec_hidden_buf, NULL, cached_len, seq_len, num_heads, 0, head_dim);
-        int total_q = seq_len * num_heads * head_dim;
-        transpose_seq_heads_kernel<<<(total_q+255)/256, 256>>>(
-            d_dec_q_buf, d_dec_hidden_buf, seq_len, num_heads, head_dim);
+        int total_q = seq_len * num_heads * (head_dim / 2);
+        rope_transpose_q_kernel<<<(total_q+255)/256, 256>>>(
+            d_dec_q_buf, d_dec_hidden_buf, cached_len, seq_len, num_heads, head_dim);
         CUDA_CHECK(cudaGetLastError());
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight",     layer);
