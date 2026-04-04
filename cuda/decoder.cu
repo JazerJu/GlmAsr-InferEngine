@@ -1151,8 +1151,6 @@ void decoder_prefill_paged_batched(
             __nv_bfloat16 *k_seq = d_dec_k_buf + (size_t) seq_offset * kv_hidden;
             __nv_bfloat16 *v_seq = d_dec_v_buf + (size_t) seq_offset * kv_hidden;
             __nv_bfloat16 *attn_seq_out = d_dec_attn_out + (size_t) seq_offset * hidden_dim;
-            __nv_bfloat16 *k_base = NULL;
-            __nv_bfloat16 *v_base = NULL;
             int total_q = seq_len * num_heads * head_dim;
 
             rope_transpose_q_kernel<<<(total_q + 255) / 256, 256>>>(
@@ -1163,12 +1161,15 @@ void decoder_prefill_paged_batched(
             gqa_attention(handle, d_dec_q_buf, k_seq, v_seq, attn_seq_out,
                           seq_len, seq_len, num_heads, num_kv_heads, head_dim,
                           true, 0);
-
+        }
+        {
+            __nv_bfloat16 *k_base = NULL;
+            __nv_bfloat16 *v_base = NULL;
             get_paged_layer_cache(pool, layer, &k_base, &v_base);
             reshape_and_cache((uint16_t *) k_base, (uint16_t *) v_base,
-                              (const uint16_t *) k_seq, (const uint16_t *) v_seq,
-                              d_slot_mapping + seq_offset,
-                              seq_len, num_kv_heads, head_dim, pool->block_size);
+                              (const uint16_t *) d_dec_k_buf, (const uint16_t *) d_dec_v_buf,
+                              d_slot_mapping,
+                              total_tokens, num_kv_heads, head_dim, pool->block_size);
         }
         if (profiling_enabled) {
             cache_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
