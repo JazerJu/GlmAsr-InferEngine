@@ -726,11 +726,9 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
 
     Tensor *w1 = ws_get(ws, "multi_modal_projector.linear_1.weight");
     Tensor *b1 = ws_get(ws, "multi_modal_projector.linear_1.bias");
-    bf16_linear(handle, eng->ws_d_proj1, eng->ws_d_concat,
-                (const bf16_t *)w1->data, (const bf16_t *)b1->data,
-                n_concat, cfg->proj_mid, cfg->enc_hidden * 4);
-
-    gelu_inplace(eng->ws_d_proj1, n_concat * cfg->proj_mid);
+    bf16_linear_gelu(handle, eng->ws_d_proj1, eng->ws_d_concat,
+                     (const bf16_t *)w1->data, (const bf16_t *)b1->data,
+                     n_concat, cfg->proj_mid, cfg->enc_hidden * 4);
 
     err = cudaMalloc((void**)&proj2, (size_t)n_concat * cfg->dec_hidden * sizeof(bf16_t));
     CHECK(err == cudaSuccess, "cudaMalloc proj2 failed: %s", cudaGetErrorString(err));
@@ -1120,10 +1118,9 @@ static int prefill_batch(Engine *eng,
         Tensor *w2 = ws_get(ws, "multi_modal_projector.linear_2.weight");
         Tensor *b2 = ws_get(ws, "multi_modal_projector.linear_2.bias");
 
-        bf16_linear(handle, d_batch_proj1, d_batch_concat,
-                    (const bf16_t *)w1->data, (const bf16_t *)b1->data,
-                    total_audio_tokens, cfg->proj_mid, cfg->enc_hidden * 4);
-        gelu_inplace(d_batch_proj1, total_audio_tokens * cfg->proj_mid);
+        bf16_linear_gelu(handle, d_batch_proj1, d_batch_concat,
+                         (const bf16_t *)w1->data, (const bf16_t *)b1->data,
+                         total_audio_tokens, cfg->proj_mid, cfg->enc_hidden * 4);
         bf16_linear(handle, d_batch_audio, d_batch_proj1,
                     (const bf16_t *)w2->data, (const bf16_t *)b2->data,
                     total_audio_tokens, cfg->dec_hidden, cfg->proj_mid);

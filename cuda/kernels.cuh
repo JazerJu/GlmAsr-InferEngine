@@ -58,6 +58,11 @@ void bf16_linear(cublasHandle_t handle,
                  const __nv_bfloat16 *x, const __nv_bfloat16 *w,
                  const __nv_bfloat16 *bias,
                  int M, int N, int K);
+void bf16_linear_gelu(cublasHandle_t handle,
+                      __nv_bfloat16 *out,
+                      const __nv_bfloat16 *x, const __nv_bfloat16 *w,
+                      const __nv_bfloat16 *bias,
+                      int M, int N, int K);
 
 void fp4_linear(cublasHandle_t handle,
                 __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,

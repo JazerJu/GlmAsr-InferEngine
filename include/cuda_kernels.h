@@ -63,6 +63,11 @@ extern void bf16_linear(void *handle,
                         const uint16_t *x, const uint16_t *w,
                         const uint16_t *bias,
                         int M, int N, int K);
+extern void bf16_linear_gelu(void *handle,
+                             uint16_t *out,
+                             const uint16_t *x, const uint16_t *w,
+                             const uint16_t *bias,
+                             int M, int N, int K);
 
 extern void fp4_linear(void *handle,
                        uint16_t *out, uint16_t *dequant_buf,

@@ -308,11 +308,8 @@ void encoder_forward(
         const Tensor *fc1w = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.mlp.fc1.bias", layer);
         const Tensor *fc1b = ws_get_const(ws, name_buf);
-        bf16_linear(handle, d_hidden_buf, layer_out, (__nv_bfloat16 *)fc1w->data,
-                    fc1b ? (__nv_bfloat16 *)fc1b->data : NULL, seq_len, ffn_dim, hidden_dim);
-
-        // 12. GELU activation
-        gelu_inplace(d_hidden_buf, seq_len * ffn_dim);
+        bf16_linear_gelu(handle, d_hidden_buf, layer_out, (__nv_bfloat16 *)fc1w->data,
+                         fc1b ? (__nv_bfloat16 *)fc1b->data : NULL, seq_len, ffn_dim, hidden_dim);
 
         // 13. FC2: ffn -> hidden
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.mlp.fc2.weight", layer);

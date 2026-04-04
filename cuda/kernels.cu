@@ -574,6 +574,20 @@ __global__ void add_bias_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *bias, i
     out[idx] = __float2bfloat16(val + b);
 }
 
+__global__ void add_bias_gelu_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *bias, int M, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * N) return;
+
+    int n = idx % N;
+    float val = __bfloat162float(out[idx]);
+    if (bias != NULL) {
+        val += __bfloat162float(bias[n]);
+    }
+    float tanh_arg = 0.79788456f * (val + 0.044715f * val * val * val);
+    float gelu = 0.5f * val * (1.0f + tanhf(tanh_arg));
+    out[idx] = __float2bfloat16(gelu);
+}
+
 void bf16_linear(cublasHandle_t handle,
                  __nv_bfloat16 *out,
                  const __nv_bfloat16 *x, const __nv_bfloat16 *w,
@@ -615,6 +629,42 @@ void bf16_linear(cublasHandle_t handle,
         add_bias_kernel<<<gridSize, blockSize>>>(out, bias, M, N);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+void bf16_linear_gelu(cublasHandle_t handle,
+                      __nv_bfloat16 *out,
+                      const __nv_bfloat16 *x, const __nv_bfloat16 *w,
+                      const __nv_bfloat16 *bias,
+                      int M, int N, int K) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasStatus_t status;
+    int blockSize;
+    int gridSize;
+
+    status = cublasGemmEx(
+        handle,
+        CUBLAS_OP_T,
+        CUBLAS_OP_N,
+        N, M, K,
+        &alpha,
+        w, CUDA_R_16BF, K,
+        x, CUDA_R_16BF, K,
+        &beta,
+        out, CUDA_R_16BF, N,
+        CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT
+    );
+
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        fprintf(stderr, "cuBLAS error in bf16_linear_gelu\n");
+        exit(1);
+    }
+
+    blockSize = 256;
+    gridSize = (M * N + blockSize - 1) / blockSize;
+    add_bias_gelu_kernel<<<gridSize, blockSize>>>(out, bias, M, N);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 /* ============================================================================
