@@ -648,8 +648,9 @@ static void gqa_attention(
     int q_ratio = q_heads / kv_heads;
     long long stride_q = (long long)query_len * head_dim;
     long long stride_score = (long long)query_len * key_len;
-    long long stride_out = (long long)query_len * head_dim;
+    long long stride_out = head_dim;
     int kv_hidden = kv_heads * head_dim;
+    int hidden_dim = q_heads * head_dim;
 
     /* ---------- Q @ K^T ---------- */
     for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
@@ -693,11 +694,12 @@ static void gqa_attention(
         int h_base = kv_h * q_ratio;
         const __nv_bfloat16 *V_h = v_cache + kv_h * head_dim;
         __nv_bfloat16 *score_base = d_dec_qk_buf + (size_t)h_base * query_len * key_len;
-        __nv_bfloat16 *out_base = d_dec_attn_buf + (size_t)h_base * query_len * head_dim;
+        __nv_bfloat16 *out_base = attn_out + (size_t)h_base * head_dim;
 
         /*
          * out_h[query_len, head_dim] = score_h[query_len, key_len] @ V_h[key_len, head_dim]
-         * Reuse the same V head across all query heads mapped to this KV head.
+         * Reuse the same V head across all query heads mapped to this KV head and write
+         * directly into the seq-first [query_len, hidden_dim] output buffer.
          */
         cublasStatus_t st = cublasGemmStridedBatchedEx(
             handle, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -706,19 +708,13 @@ static void gqa_attention(
             V_h,         CUDA_R_16BF, kv_hidden, 0,
             score_base,  CUDA_R_16BF, key_len, stride_score,
             &b1,
-            out_base,    CUDA_R_16BF, head_dim, stride_out,
+            out_base,    CUDA_R_16BF, hidden_dim, stride_out,
             q_ratio, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         if (st != CUBLAS_STATUS_SUCCESS) {
             fprintf(stderr, "cuBLAS score@V failed kv_head=%d: %d\n", kv_h, st);
             exit(1);
         }
     }
-
-    /* Merge [q_heads, query_len, head_dim] → [query_len, hidden_dim] */
-    int total = query_len * q_heads * head_dim;
-    merge_attn_heads_kernel<<<(total+255)/256, 256>>>(
-        attn_out, d_dec_attn_buf, query_len, q_heads, head_dim);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 /* ---- weight lookup helpers ---- */
