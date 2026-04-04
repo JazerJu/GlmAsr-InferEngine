@@ -611,18 +611,15 @@ static void gqa_attention(
     const float alpha = scale, beta = 0.0f;
     const float a1 = 1.0f,    b1 = 0.0f;
     int q_ratio = q_heads / kv_heads;
-    int n_kv = key_len * head_dim;
     long long stride_q = (long long)query_len * head_dim;
     long long stride_score = (long long)query_len * key_len;
     long long stride_out = (long long)query_len * head_dim;
+    int kv_hidden = kv_heads * head_dim;
 
     /* ---------- Q @ K^T ---------- */
     for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
-        extract_kv_head_kernel<<<(n_kv+255)/256, 256>>>(
-            d_dec_kv_buf, k_cache, key_len, kv_heads, head_dim, kv_h);
-        CUDA_CHECK(cudaGetLastError());
-
         int h_base = kv_h * q_ratio;
+        const __nv_bfloat16 *K_h = k_cache + kv_h * head_dim;
         __nv_bfloat16 *Q_base = q_buf + (size_t)h_base * query_len * head_dim;
         __nv_bfloat16 *score_base = d_dec_qk_buf + (size_t)h_base * query_len * key_len;
 
@@ -634,7 +631,7 @@ static void gqa_attention(
             handle, CUBLAS_OP_T, CUBLAS_OP_N,
             key_len, query_len, head_dim,
             &alpha,
-            d_dec_kv_buf, CUDA_R_16BF, head_dim, 0,
+            K_h,         CUDA_R_16BF, kv_hidden, 0,
             Q_base,      CUDA_R_16BF, head_dim, stride_q,
             &beta,
             score_base,  CUDA_R_16BF, key_len, stride_score,
@@ -658,11 +655,8 @@ static void gqa_attention(
 
     /* ---------- score @ V ---------- */
     for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
-        extract_kv_head_kernel<<<(n_kv+255)/256, 256>>>(
-            d_dec_kv_buf, v_cache, key_len, kv_heads, head_dim, kv_h);
-        CUDA_CHECK(cudaGetLastError());
-
         int h_base = kv_h * q_ratio;
+        const __nv_bfloat16 *V_h = v_cache + kv_h * head_dim;
         __nv_bfloat16 *score_base = d_dec_qk_buf + (size_t)h_base * query_len * key_len;
         __nv_bfloat16 *out_base = d_dec_attn_buf + (size_t)h_base * query_len * head_dim;
 
@@ -674,7 +668,7 @@ static void gqa_attention(
             handle, CUBLAS_OP_N, CUBLAS_OP_N,
             head_dim, query_len, key_len,
             &a1,
-            d_dec_kv_buf, CUDA_R_16BF, head_dim, 0,
+            V_h,         CUDA_R_16BF, kv_hidden, 0,
             score_base,  CUDA_R_16BF, key_len, stride_score,
             &b1,
             out_base,    CUDA_R_16BF, head_dim, stride_out,
