@@ -749,6 +749,73 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     return proj2;
 }
 
+static bf16_t* encode_audio_concat(Engine *eng, const float *pcm, int num_samples, int *out_n_concat_rows) {
+    Model *m = eng->model;
+    cublasHandle_t handle = (cublasHandle_t)m->cublas;
+    ModelConfig *cfg = &m->cfg;
+    WeightStore *ws = &m->ws;
+    bf16_t *concat_out = NULL;
+    int n_frames = 0;
+    int conv1_out_len;
+    int conv2_out_len;
+    int enc_seq_len;
+    int n_concat;
+    int pcm_samples;
+    int max_pcm_samples;
+    cudaError_t err;
+
+    max_pcm_samples = cfg->max_audio_frames * 160 + 400;
+    pcm_samples = num_samples;
+    if (pcm_samples > max_pcm_samples) {
+        pcm_samples = max_pcm_samples;
+    }
+
+    err = cudaMemcpy(eng->ws_d_pcm, pcm, (size_t)pcm_samples * sizeof(float), cudaMemcpyHostToDevice);
+    CHECK(err == cudaSuccess, "cudaMemcpy ws_d_pcm failed: %s", cudaGetErrorString(err));
+
+    mel_spectrogram(eng->ws_d_pcm, pcm_samples,
+                    (const float *)eng->mel_filters.data,
+                    (void*)eng->ws_d_mel, &n_frames);
+
+    Tensor *conv1_w = ws_get(ws, "audio_tower.conv1.weight");
+    Tensor *conv1_b = ws_get(ws, "audio_tower.conv1.bias");
+    Tensor *conv2_w = ws_get(ws, "audio_tower.conv2.weight");
+    Tensor *conv2_b = ws_get(ws, "audio_tower.conv2.bias");
+
+    conv1_out_len = n_frames;
+    conv1d_forward((void*)eng->ws_d_conv1, (void*)eng->ws_d_mel,
+                   conv1_w->data, conv1_b->data,
+                   cfg->num_mel_bins, cfg->enc_hidden, n_frames, 3, 1, 1);
+    gelu_inplace((void*)eng->ws_d_conv1, cfg->enc_hidden * conv1_out_len);
+
+    conv2_out_len = (conv1_out_len + 2 * 1 - 3) / 2 + 1;
+    conv1d_forward((void*)eng->ws_d_conv2, (void*)eng->ws_d_conv1,
+                   conv2_w->data, conv2_b->data,
+                   cfg->enc_hidden, cfg->enc_hidden, conv1_out_len, 3, 2, 1);
+    gelu_inplace((void*)eng->ws_d_conv2, cfg->enc_hidden * conv2_out_len);
+
+    enc_seq_len = conv2_out_len;
+    transpose_2d((void*)eng->ws_d_enc_out, (void*)eng->ws_d_conv2, cfg->enc_hidden, enc_seq_len);
+    encoder_forward(handle, ws, (void*)eng->ws_d_enc_out, enc_seq_len, cfg);
+
+    n_frames = enc_seq_len;
+    n_concat = n_frames / 4;
+    concat_4frames(eng->ws_d_concat, eng->ws_d_enc_out, n_frames, cfg->enc_hidden);
+
+    if (n_concat > 0) {
+        err = cudaMalloc((void**)&concat_out,
+                         (size_t)n_concat * cfg->enc_hidden * 4 * sizeof(bf16_t));
+        CHECK(err == cudaSuccess, "cudaMalloc concat_out failed: %s", cudaGetErrorString(err));
+        err = cudaMemcpy(concat_out, eng->ws_d_concat,
+                         (size_t)n_concat * cfg->enc_hidden * 4 * sizeof(bf16_t),
+                         cudaMemcpyDeviceToDevice);
+        CHECK(err == cudaSuccess, "concat_out copy failed: %s", cudaGetErrorString(err));
+    }
+
+    *out_n_concat_rows = n_concat;
+    return concat_out;
+}
+
 static int materialize_sequence_prompt(Engine *eng, Sequence *seq) {
     ModelConfig *cfg;
     bf16_t *audio_embeds;
@@ -966,10 +1033,17 @@ static int prefill_batch(Engine *eng,
     int *sampled_tokens = eng->h_decode_prev_ids;
     BlockTable *batch_bts = eng->h_decode_batch_bts;
     Sequence **prefill_seqs = NULL;
+    bf16_t **concat_feats = NULL;
+    bf16_t **audio_embeds = NULL;
+    int *audio_tokens = NULL;
+    int *audio_offsets = NULL;
     int num_prefill = 0;
     int total_tokens = 0;
+    int total_audio_tokens = 0;
     uint64_t start_ns;
     uint64_t elapsed_ns;
+    uint64_t audio_encode_ns = 0;
+    uint64_t prompt_build_ns = 0;
     uint64_t block_alloc_ns = 0;
     uint64_t embed_ns = 0;
     uint64_t audio_copy_ns = 0;
@@ -980,35 +1054,157 @@ static int prefill_batch(Engine *eng,
 
     prefill_seqs = (Sequence **) malloc((size_t) sr->num_seqs * sizeof(*prefill_seqs));
     CHECK(prefill_seqs != NULL, "Failed to allocate prefill sequence scratch");
+    concat_feats = (bf16_t **) calloc((size_t) sr->num_seqs, sizeof(*concat_feats));
+    CHECK(concat_feats != NULL, "Failed to allocate batched concat scratch");
+    audio_embeds = (bf16_t **) calloc((size_t) sr->num_seqs, sizeof(*audio_embeds));
+    CHECK(audio_embeds != NULL, "Failed to allocate batched audio embed scratch");
+    audio_tokens = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_tokens));
+    CHECK(audio_tokens != NULL, "Failed to allocate batched audio token scratch");
+    audio_offsets = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_offsets));
+    CHECK(audio_offsets != NULL, "Failed to allocate batched audio offset scratch");
 
     decoder_cleanup();
 
     start_ns = eng->profile.enabled ? engine_now_ns() : 0;
     for (int i = 0; i < sr->num_seqs; i++) {
         Sequence *seq = sr->seqs[i];
-        int total_seq;
-        int needed_blocks;
+        int n_concat = 0;
 
         if (sr->seq_input_lens[i] <= 1) {
             continue;
         }
 
-        CHECK(materialize_sequence_prompt(eng, seq) == 0,
-              "materialize_sequence_prompt failed for seq %d", seq->seq_id);
+        prefill_seqs[num_prefill] = seq;
+        concat_feats[num_prefill] = encode_audio_concat(eng, seq->pcm, seq->num_samples, &n_concat);
+        audio_tokens[num_prefill] = n_concat;
+        audio_offsets[num_prefill] = total_audio_tokens;
+        total_audio_tokens += n_concat;
+        num_prefill++;
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        audio_encode_ns = elapsed_ns;
+    }
 
-        total_seq = seq->num_prompt_tokens;
-        needed_blocks = (total_seq + m->kv_pool->block_size - 1) / m->kv_pool->block_size;
+    if (num_prefill <= 0) {
+        free(audio_offsets);
+        free(audio_tokens);
+        free(audio_embeds);
+        free(concat_feats);
+        free(prefill_seqs);
+        return 0;
+    }
+
+    if (total_audio_tokens > 0) {
+        bf16_t *d_batch_concat = NULL;
+        bf16_t *d_batch_proj1 = NULL;
+        Tensor *w1 = ws_get(ws, "multi_modal_projector.linear_1.weight");
+        Tensor *b1 = ws_get(ws, "multi_modal_projector.linear_1.bias");
+        Tensor *w2 = ws_get(ws, "multi_modal_projector.linear_2.weight");
+        Tensor *b2 = ws_get(ws, "multi_modal_projector.linear_2.bias");
+
+        err = cudaMalloc((void**)&d_batch_concat,
+                         (size_t)total_audio_tokens * cfg->enc_hidden * 4 * sizeof(bf16_t));
+        CHECK(err == cudaSuccess, "cudaMalloc d_batch_concat failed: %s", cudaGetErrorString(err));
+        err = cudaMalloc((void**)&d_batch_proj1,
+                         (size_t)total_audio_tokens * cfg->proj_mid * sizeof(bf16_t));
+        CHECK(err == cudaSuccess, "cudaMalloc d_batch_proj1 failed: %s", cudaGetErrorString(err));
+
+        for (int i = 0; i < num_prefill; i++) {
+            if (audio_tokens[i] <= 0) {
+                continue;
+            }
+            err = cudaMemcpy(d_batch_concat + (size_t)audio_offsets[i] * cfg->enc_hidden * 4,
+                             concat_feats[i],
+                             (size_t)audio_tokens[i] * cfg->enc_hidden * 4 * sizeof(bf16_t),
+                             cudaMemcpyDeviceToDevice);
+            CHECK(err == cudaSuccess, "batch concat copy failed: %s", cudaGetErrorString(err));
+        }
+
+        bf16_linear(handle, d_batch_proj1, d_batch_concat,
+                    (const bf16_t *)w1->data, (const bf16_t *)b1->data,
+                    total_audio_tokens, cfg->proj_mid, cfg->enc_hidden * 4);
+        gelu_inplace(d_batch_proj1, total_audio_tokens * cfg->proj_mid);
+        bf16_linear(handle, eng->ws_d_pf_input, d_batch_proj1,
+                    (const bf16_t *)w2->data, (const bf16_t *)b2->data,
+                    total_audio_tokens, cfg->dec_hidden, cfg->proj_mid);
+
+        for (int i = 0; i < num_prefill; i++) {
+            if (audio_tokens[i] <= 0) {
+                continue;
+            }
+            err = cudaMalloc((void**)&audio_embeds[i],
+                             (size_t)audio_tokens[i] * cfg->dec_hidden * sizeof(bf16_t));
+            CHECK(err == cudaSuccess, "cudaMalloc batched audio_embeds failed: %s", cudaGetErrorString(err));
+            engine_profile_note_audio_alloc(eng, engine_audio_embed_bytes(cfg, audio_tokens[i]));
+            err = cudaMemcpy(audio_embeds[i],
+                             eng->ws_d_pf_input + (size_t)audio_offsets[i] * cfg->dec_hidden,
+                             (size_t)audio_tokens[i] * cfg->dec_hidden * sizeof(bf16_t),
+                             cudaMemcpyDeviceToDevice);
+            CHECK(err == cudaSuccess, "batched projector scatter failed: %s", cudaGetErrorString(err));
+        }
+
+        cudaFree(d_batch_proj1);
+        cudaFree(d_batch_concat);
+    }
+
+    for (int i = 0; i < num_prefill; i++) {
+        if (concat_feats[i] != NULL) {
+            cudaFree(concat_feats[i]);
+            concat_feats[i] = NULL;
+        }
+    }
+
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        audio_encode_ns += elapsed_ns;
+        engine_profile_record_duration(audio_encode_ns,
+                                       &eng->profile.prefill_audio_encode_ns_total,
+                                       &eng->profile.prefill_audio_encode_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    for (int i = 0; i < num_prefill; i++) {
+        Sequence *seq = prefill_seqs[i];
+        int *prompt_ids = NULL;
+        int total_seq = 0;
+
+        CHECK(build_prompt_input_ids(cfg, audio_tokens[i], &prompt_ids, &total_seq) == 0,
+              "build_prompt_input_ids failed for seq %d", seq->seq_id);
+        seq_set_prompt(seq, prompt_ids, total_seq, audio_tokens[i], audio_embeds[i]);
+        seq->estimated_audio_tokens = audio_tokens[i];
+        seq->estimated_prompt_tokens = total_seq;
+        seq->estimated_total_tokens = total_seq + seq->max_new_tokens;
+        seq->estimated_total_blocks = (total_seq + m->kv_pool->block_size - 1) /
+                                      m->kv_pool->block_size;
+        free(prompt_ids);
+        free(seq->pcm);
+        seq->pcm = NULL;
+        seq->num_samples = 0;
+    }
+    if (eng->profile.enabled) {
+        elapsed_ns = engine_now_ns() - start_ns;
+        prompt_build_ns = elapsed_ns;
+        engine_profile_record_duration(elapsed_ns,
+                                       &eng->profile.prefill_prompt_build_ns_total,
+                                       &eng->profile.prefill_prompt_build_ns_max);
+    }
+
+    start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    for (int i = 0; i < num_prefill; i++) {
+        Sequence *seq = prefill_seqs[i];
+        int total_seq = seq->num_prompt_tokens;
+        int needed_blocks = (total_seq + m->kv_pool->block_size - 1) / m->kv_pool->block_size;
+
         while (seq->bt.num_blocks < needed_blocks) {
             CHECK(engine_append_block(eng, seq) == 0,
                   "engine_append_block failed for seq %d", seq->seq_id);
         }
 
-        prefill_seqs[num_prefill] = seq;
-        seq_offsets[num_prefill] = total_tokens;
-        seq_lens[num_prefill] = total_seq;
-        batch_bts[num_prefill] = seq->bt;
+        seq_offsets[i] = total_tokens;
+        seq_lens[i] = total_seq;
+        batch_bts[i] = seq->bt;
         total_tokens += total_seq;
-        num_prefill++;
     }
     if (eng->profile.enabled) {
         elapsed_ns = engine_now_ns() - start_ns;
@@ -1016,11 +1212,6 @@ static int prefill_batch(Engine *eng,
         engine_profile_record_duration(elapsed_ns,
                                        &eng->profile.prefill_block_alloc_ns_total,
                                        &eng->profile.prefill_block_alloc_ns_max);
-    }
-
-    if (num_prefill <= 0) {
-        free(prefill_seqs);
-        return 0;
     }
 
     h_prefill_ids = (int *) malloc((size_t) total_tokens * sizeof(*h_prefill_ids));
@@ -1066,7 +1257,7 @@ static int prefill_batch(Engine *eng,
         engine_profile_record_duration(elapsed_ns,
                                        &eng->profile.prefill_audio_copy_ns_total,
                                        &eng->profile.prefill_audio_copy_ns_max);
-        engine_profile_record_duration(block_alloc_ns + embed_ns + audio_copy_ns,
+        engine_profile_record_duration(prompt_build_ns + block_alloc_ns + embed_ns + audio_copy_ns,
                                        &eng->profile.prefill_prepare_ns_total,
                                        &eng->profile.prefill_prepare_ns_max);
     }
@@ -1117,6 +1308,8 @@ static int prefill_batch(Engine *eng,
         }
 
         if (seq->audio_embeds) {
+            engine_profile_note_audio_free(eng,
+                                           engine_audio_embed_bytes(cfg, seq->num_audio_tokens));
             cudaFree(seq->audio_embeds);
             seq->audio_embeds = NULL;
         }
@@ -1125,6 +1318,10 @@ static int prefill_batch(Engine *eng,
     }
 
     free(h_prefill_ids);
+    free(audio_offsets);
+    free(audio_tokens);
+    free(audio_embeds);
+    free(concat_feats);
     free(prefill_seqs);
     return num_prefill;
 }
