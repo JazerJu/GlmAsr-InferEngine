@@ -113,6 +113,8 @@ void decoder_cleanup(void);
 void decoder_cleanup_all(void);
 void decoder_decode_kernel_profile_reset(void);
 void decoder_decode_kernel_profile_get(DecodeKernelProfileStats *out_stats);
+void decoder_prefill_kernel_profile_reset(void);
+void decoder_prefill_kernel_profile_get(PrefillKernelProfileStats *out_stats);
 
 void decoder_decode_step(cublasHandle_t handle, const WeightStore *ws,
                          __nv_bfloat16 *hidden,

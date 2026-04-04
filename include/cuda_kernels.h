@@ -115,6 +115,8 @@ extern void decoder_scratch_profile_reset(void);
 extern void decoder_scratch_profile_get(ScratchProfileStats *out_stats);
 extern void decoder_decode_kernel_profile_reset(void);
 extern void decoder_decode_kernel_profile_get(DecodeKernelProfileStats *out_stats);
+extern void decoder_prefill_kernel_profile_reset(void);
+extern void decoder_prefill_kernel_profile_get(PrefillKernelProfileStats *out_stats);
 
 extern void decoder_decode_step(void *handle, const void *ws,
                                 uint16_t *hidden,

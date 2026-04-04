@@ -36,6 +36,7 @@ static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [token_capacity, ffn_dim]      
 static bool dec_buffers_allocated = false;
 static ScratchProfileStats decoder_scratch_stats = {};
 static DecodeKernelProfileStats decoder_decode_kernel_stats = {};
+static PrefillKernelProfileStats decoder_prefill_kernel_stats = {};
 static int decoder_token_capacity = 0;
 static int decoder_attn_capacity = 0;
 static size_t decoder_q_bytes = 0;
@@ -491,6 +492,19 @@ extern "C" void decoder_decode_kernel_profile_get(DecodeKernelProfileStats *out_
     *out_stats = decoder_decode_kernel_stats;
 }
 
+extern "C" void decoder_prefill_kernel_profile_reset(void)
+{
+    memset(&decoder_prefill_kernel_stats, 0, sizeof(decoder_prefill_kernel_stats));
+}
+
+extern "C" void decoder_prefill_kernel_profile_get(PrefillKernelProfileStats *out_stats)
+{
+    if (out_stats == NULL) {
+        return;
+    }
+    *out_stats = decoder_prefill_kernel_stats;
+}
+
 /* ---- helper kernels ---- */
 
 /* Transpose [seq, n_heads, head_dim] → [n_heads, seq, head_dim] */
@@ -569,82 +583,81 @@ static void gqa_attention(
     const float alpha = scale, beta = 0.0f;
     const float a1 = 1.0f,    b1 = 0.0f;
     int q_ratio = q_heads / kv_heads;
+    int n_kv = key_len * head_dim;
 
     /* ---------- Q @ K^T ---------- */
-    for (int h = 0; h < q_heads; h++) {
-        int kv_h = h / q_ratio;
-        __nv_bfloat16 *Q_h     = q_buf + (size_t)h * query_len * head_dim;
-        __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
-
-        /* Extract K head kv_h → d_dec_kv_buf [key_len, head_dim] */
-        int n_kv = key_len * head_dim;
+    for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
         extract_kv_head_kernel<<<(n_kv+255)/256, 256>>>(
             d_dec_kv_buf, k_cache, key_len, kv_heads, head_dim, kv_h);
         CUDA_CHECK(cudaGetLastError());
 
-        /*
-         * score_h[query_len, key_len] = Q_h[query_len, head_dim] @ K_h^T[head_dim, key_len]
-         * cuBLAS (col-major):  C^T = K^T @ Q → N, M, K: key_len, query_len, head_dim
-         *   op_A=T (transpose K [key_len,head_dim] → [head_dim,key_len])
-         *   op_B=N (Q [query_len,head_dim])
-         */
-        cublasStatus_t st = cublasGemmEx(
-            handle, CUBLAS_OP_T, CUBLAS_OP_N,
-            key_len, query_len, head_dim,
-            &alpha,
-            d_dec_kv_buf, CUDA_R_16BF, head_dim,
-            Q_h,          CUDA_R_16BF, head_dim,
-            &beta,
-            score_h,      CUDA_R_16BF, key_len,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            fprintf(stderr, "cuBLAS Q@K^T failed head=%d: %d\n", h, st);
-            exit(1);
-        }
+        for (int q_sub = 0; q_sub < q_ratio; q_sub++) {
+            int h = kv_h * q_ratio + q_sub;
+            __nv_bfloat16 *Q_h     = q_buf + (size_t)h * query_len * head_dim;
+            __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
 
-        /* Apply causal mask */
-        if (causal) {
-            int n_score = query_len * key_len;
-            causal_mask_kernel<<<(n_score+255)/256, 256>>>(
-                score_h, query_len, key_len, q_offset);
-            CUDA_CHECK(cudaGetLastError());
-        }
+            /*
+             * score_h[query_len, key_len] = Q_h[query_len, head_dim] @ K_h^T[head_dim, key_len]
+             * cuBLAS (col-major):  C^T = K^T @ Q → N, M, K: key_len, query_len, head_dim
+             *   op_A=T (transpose K [key_len,head_dim] → [head_dim,key_len])
+             *   op_B=N (Q [query_len,head_dim])
+             */
+            cublasStatus_t st = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                key_len, query_len, head_dim,
+                &alpha,
+                d_dec_kv_buf, CUDA_R_16BF, head_dim,
+                Q_h,          CUDA_R_16BF, head_dim,
+                &beta,
+                score_h,      CUDA_R_16BF, key_len,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "cuBLAS Q@K^T failed head=%d: %d\n", h, st);
+                exit(1);
+            }
 
-        /* Softmax over key_len dimension */
-        softmax_inplace(score_h, query_len, key_len);
+            if (causal) {
+                int n_score = query_len * key_len;
+                causal_mask_kernel<<<(n_score+255)/256, 256>>>(
+                    score_h, query_len, key_len, q_offset);
+                CUDA_CHECK(cudaGetLastError());
+            }
+
+            softmax_inplace(score_h, query_len, key_len);
+        }
     }
 
     /* ---------- score @ V ---------- */
-    for (int h = 0; h < q_heads; h++) {
-        int kv_h = h / q_ratio;
-        __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
-        __nv_bfloat16 *out_h   = d_dec_attn_buf + (size_t)h * query_len * head_dim;
-
-        /* Extract V head kv_h → d_dec_kv_buf [key_len, head_dim] */
-        int n_kv = key_len * head_dim;
+    for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
         extract_kv_head_kernel<<<(n_kv+255)/256, 256>>>(
             d_dec_kv_buf, v_cache, key_len, kv_heads, head_dim, kv_h);
         CUDA_CHECK(cudaGetLastError());
 
-        /*
-         * out_h[query_len, head_dim] = score_h[query_len, key_len] @ V_h[key_len, head_dim]
-         * cuBLAS (col-major): C^T = V^T @ score^T
-         *   op_A=N (V [key_len,head_dim] as col-major [head_dim,key_len])
-         *   op_B=N (score [query_len,key_len] as col-major [key_len,query_len])
-         *   m=head_dim, n=query_len, k=key_len
-         */
-        cublasStatus_t st = cublasGemmEx(
-            handle, CUBLAS_OP_N, CUBLAS_OP_N,
-            head_dim, query_len, key_len,
-            &a1,
-            d_dec_kv_buf, CUDA_R_16BF, head_dim,
-            score_h,      CUDA_R_16BF, key_len,
-            &b1,
-            out_h,        CUDA_R_16BF, head_dim,
-            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (st != CUBLAS_STATUS_SUCCESS) {
-            fprintf(stderr, "cuBLAS score@V failed head=%d: %d\n", h, st);
-            exit(1);
+        for (int q_sub = 0; q_sub < q_ratio; q_sub++) {
+            int h = kv_h * q_ratio + q_sub;
+            __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
+            __nv_bfloat16 *out_h   = d_dec_attn_buf + (size_t)h * query_len * head_dim;
+
+            /*
+             * out_h[query_len, head_dim] = score_h[query_len, key_len] @ V_h[key_len, head_dim]
+             * cuBLAS (col-major): C^T = V^T @ score^T
+             *   op_A=N (V [key_len,head_dim] as col-major [head_dim,key_len])
+             *   op_B=N (score [query_len,key_len] as col-major [key_len,query_len])
+             *   m=head_dim, n=query_len, k=key_len
+             */
+            cublasStatus_t st = cublasGemmEx(
+                handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                head_dim, query_len, key_len,
+                &a1,
+                d_dec_kv_buf, CUDA_R_16BF, head_dim,
+                score_h,      CUDA_R_16BF, key_len,
+                &b1,
+                out_h,        CUDA_R_16BF, head_dim,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                fprintf(stderr, "cuBLAS score@V failed head=%d: %d\n", h, st);
+                exit(1);
+            }
         }
     }
 
@@ -950,6 +963,14 @@ void decoder_prefill_paged_batched(
     int64_t *h_slot_mapping = NULL;
     int64_t *d_slot_mapping = NULL;
     __nv_bfloat16 *layer_out = hidden;
+    int profiling_enabled = decoder_profile_enabled();
+    cudaEvent_t phase_start = NULL;
+    cudaEvent_t phase_stop = NULL;
+    uint64_t qkv_ns_total = 0;
+    uint64_t cache_ns_total = 0;
+    uint64_t attn_ns_total = 0;
+    uint64_t o_proj_ns_total = 0;
+    uint64_t mlp_ns_total = 0;
     char w[256], ws_n[256], ws2[256], in_s[256], pre[256];
 
     CHECK(total_tokens > 0, "decoder_prefill_paged_batched requires tokens");
@@ -966,6 +987,11 @@ void decoder_prefill_paged_batched(
 
     allocate_decoder_buffers(total_tokens, max_seq_len, hidden_dim, ffn_dim,
                              num_heads, num_kv_heads, head_dim);
+
+    if (profiling_enabled) {
+        CUDA_CHECK(cudaEventCreate(&phase_start));
+        CUDA_CHECK(cudaEventCreate(&phase_stop));
+    }
 
     h_slot_mapping = (int64_t *) malloc((size_t) total_tokens * sizeof(*h_slot_mapping));
     CHECK(h_slot_mapping != NULL, "Failed to allocate batched prefill slot mapping");
@@ -1025,6 +1051,12 @@ void decoder_prefill_paged_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
         fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, kv_hidden, hidden_dim, true);
+        if (profiling_enabled) {
+            CUDA_CHECK(cudaEventRecord(phase_start));
+            CUDA_CHECK(cudaEventRecord(phase_stop));
+            qkv_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         for (int seq = 0; seq < num_seqs; seq++) {
             int seq_len = seq_lens[seq];
@@ -1052,6 +1084,10 @@ void decoder_prefill_paged_batched(
                               d_slot_mapping + seq_offset,
                               seq_len, num_kv_heads, head_dim, pool->block_size);
         }
+        if (profiling_enabled) {
+            cache_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.o_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.o_proj.weight_scale", layer);
@@ -1060,6 +1096,10 @@ void decoder_prefill_paged_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, hidden_dim, true);
+        if (profiling_enabled) {
+            attn_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         residual_add(layer_out, layer_out, d_dec_residual, n_hidden);
 
@@ -1096,8 +1136,16 @@ void decoder_prefill_paged_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
         fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, ffn_dim, true);
+        if (profiling_enabled) {
+            o_proj_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+            CUDA_CHECK(cudaEventRecord(phase_start));
+        }
 
         residual_add(layer_out, layer_out, d_dec_residual, n_hidden);
+        if (profiling_enabled) {
+            CUDA_CHECK(cudaEventRecord(phase_stop));
+            mlp_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
+        }
     }
 
     {
@@ -1108,6 +1156,25 @@ void decoder_prefill_paged_batched(
     CUDA_CHECK(cudaFree(d_slot_mapping));
     decoder_note_free((size_t) total_tokens * sizeof(*d_slot_mapping));
     free(h_slot_mapping);
+    if (profiling_enabled) {
+        decoder_profile_record_duration(qkv_ns_total,
+                                        &decoder_prefill_kernel_stats.qkv_ns_total,
+                                        &decoder_prefill_kernel_stats.qkv_ns_max);
+        decoder_profile_record_duration(cache_ns_total,
+                                        &decoder_prefill_kernel_stats.cache_ns_total,
+                                        &decoder_prefill_kernel_stats.cache_ns_max);
+        decoder_profile_record_duration(attn_ns_total,
+                                        &decoder_prefill_kernel_stats.attn_ns_total,
+                                        &decoder_prefill_kernel_stats.attn_ns_max);
+        decoder_profile_record_duration(o_proj_ns_total,
+                                        &decoder_prefill_kernel_stats.o_proj_ns_total,
+                                        &decoder_prefill_kernel_stats.o_proj_ns_max);
+        decoder_profile_record_duration(mlp_ns_total,
+                                        &decoder_prefill_kernel_stats.mlp_ns_total,
+                                        &decoder_prefill_kernel_stats.mlp_ns_max);
+        CUDA_CHECK(cudaEventDestroy(phase_start));
+        CUDA_CHECK(cudaEventDestroy(phase_stop));
+    }
 }
 
 void decoder_decode_step(
