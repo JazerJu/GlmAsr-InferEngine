@@ -169,10 +169,10 @@ int model_load(Model *m, const char *model_dir) {
     cublasCreate(&handle);
     m->cublas = (void*)handle;
 
-    /* Allocate dequant buffer: largest FP4 weight after dequant
-     * gate_proj [6144, 2048] -> 6144*2048*2 = 25MB
-     * Add margin for prequant_tmp: max_seq (1024) * max_dim (6144) * 2 = 12MB */
-    size_t dequant_size = (size_t)m->cfg.dec_ffn * m->cfg.dec_hidden * sizeof(bf16_t) + 
+    /* Allocate dequant buffer:
+     * - two FFN-sized dequantized weight matrices for fused gate+up decode experiments
+     * - margin for prequant_tmp: max_seq (1024) * max_dim (6144) * 2 = 12MB */
+    size_t dequant_size = 2 * (size_t)m->cfg.dec_ffn * m->cfg.dec_hidden * sizeof(bf16_t) +
                           1024 * (size_t)m->cfg.dec_ffn * sizeof(bf16_t);
     cudaMalloc(&m->dequant_buf.data, dequant_size);
     m->dequant_buf.dtype = DTYPE_BF16;

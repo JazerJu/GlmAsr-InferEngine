@@ -68,6 +68,9 @@ extern void bf16_linear_gelu(void *handle,
                              const uint16_t *x, const uint16_t *w,
                              const uint16_t *bias,
                              int M, int N, int K);
+extern void silu_mul_split_packed(uint16_t *out,
+                                  const uint16_t *packed_gate_up,
+                                  int M, int N);
 
 extern void fp4_linear(void *handle,
                        uint16_t *out, uint16_t *dequant_buf,

@@ -57,6 +57,7 @@ static __nv_bfloat16 *bd_batched_v       = NULL;
 static __nv_bfloat16 *bd_batched_attn    = NULL;
 static __nv_bfloat16 *bd_gate_batch      = NULL;
 static __nv_bfloat16 *bd_up_batch        = NULL;
+static __nv_bfloat16 *bd_gate_up_packed  = NULL;
 static int64_t        *bd_slot_mapping   = NULL;
 static int            *bd_total_seq_lens = NULL;
 static int            *bd_block_tables   = NULL;
@@ -410,6 +411,7 @@ static void ensure_batched_buffers(int num_seqs, int max_blocks_per_seq,
     if (bd_batched_attn)    { CUDA_CHECK(cudaFree(bd_batched_attn));    bd_batched_attn = NULL; }
     if (bd_gate_batch)      { CUDA_CHECK(cudaFree(bd_gate_batch));      bd_gate_batch = NULL; }
     if (bd_up_batch)        { CUDA_CHECK(cudaFree(bd_up_batch));        bd_up_batch = NULL; }
+    if (bd_gate_up_packed)  { CUDA_CHECK(cudaFree(bd_gate_up_packed));  bd_gate_up_packed = NULL; }
     if (bd_slot_mapping)    { CUDA_CHECK(cudaFree(bd_slot_mapping));    bd_slot_mapping = NULL; }
     if (bd_total_seq_lens)  { CUDA_CHECK(cudaFree(bd_total_seq_lens));  bd_total_seq_lens = NULL; }
     if (bd_block_tables)    { CUDA_CHECK(cudaFree(bd_block_tables));    bd_block_tables = NULL; }
@@ -430,11 +432,12 @@ static void ensure_batched_buffers(int num_seqs, int max_blocks_per_seq,
     CUDA_CHECK(cudaMalloc(&bd_batched_attn,   h_bytes));
     CUDA_CHECK(cudaMalloc(&bd_gate_batch,     f_bytes));
     CUDA_CHECK(cudaMalloc(&bd_up_batch,       f_bytes));
+    CUDA_CHECK(cudaMalloc(&bd_gate_up_packed, f_bytes * 2));
     CUDA_CHECK(cudaMalloc(&bd_slot_mapping,   (size_t)num_seqs * sizeof(int64_t)));
     CUDA_CHECK(cudaMalloc(&bd_total_seq_lens, (size_t)num_seqs * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&bd_block_tables,   bt_bytes));
 
-    decoder_note_alloc(h_bytes * 3 + f_bytes * 2 + k_bytes * 2 +
+    decoder_note_alloc(h_bytes * 3 + f_bytes * 4 + k_bytes * 2 +
                        (size_t)num_seqs * (sizeof(int64_t) + sizeof(int)) + bt_bytes);
 }
 
@@ -447,6 +450,7 @@ static void free_batched_buffers(void) {
     if (bd_batched_attn)    { CUDA_CHECK(cudaFree(bd_batched_attn));    bd_batched_attn = NULL; }
     if (bd_gate_batch)      { CUDA_CHECK(cudaFree(bd_gate_batch));      bd_gate_batch = NULL; }
     if (bd_up_batch)        { CUDA_CHECK(cudaFree(bd_up_batch));        bd_up_batch = NULL; }
+    if (bd_gate_up_packed)  { CUDA_CHECK(cudaFree(bd_gate_up_packed));  bd_gate_up_packed = NULL; }
     if (bd_slot_mapping)    { CUDA_CHECK(cudaFree(bd_slot_mapping));    bd_slot_mapping = NULL; }
     if (bd_total_seq_lens)  { CUDA_CHECK(cudaFree(bd_total_seq_lens));  bd_total_seq_lens = NULL; }
     if (bd_block_tables)    { CUDA_CHECK(cudaFree(bd_block_tables));    bd_block_tables = NULL; }
@@ -781,6 +785,46 @@ static void fp4_proj(
                tpre ? (__nv_bfloat16 *)tpre->data : NULL,
                NULL,
                M, N, K);
+}
+
+static int fp4_proj_pair_same_input(
+    cublasHandle_t handle,
+    __nv_bfloat16 *out_packed,
+    __nv_bfloat16 *dequant_buf,
+    const __nv_bfloat16 *x,
+    const WeightStore *ws,
+    const char *w0_name, const char *ws0_name, const char *ws20_name, const char *pre0_name,
+    const char *w1_name, const char *ws1_name, const char *ws21_name, const char *pre1_name,
+    int M, int N, int K)
+{
+    const Tensor *tw0   = wget(ws, w0_name);
+    const Tensor *tws0  = wget_opt(ws, ws0_name);
+    const Tensor *tws20 = wget_opt(ws, ws20_name);
+    const Tensor *tpre0 = wget_opt(ws, pre0_name);
+    const Tensor *tw1   = wget(ws, w1_name);
+    const Tensor *tws1  = wget_opt(ws, ws1_name);
+    const Tensor *tws21 = wget_opt(ws, ws21_name);
+    const Tensor *tpre1 = wget_opt(ws, pre1_name);
+    __nv_bfloat16 *w0_bf16 = dequant_buf;
+    __nv_bfloat16 *w1_bf16 = dequant_buf + (size_t)N * K;
+
+    if (tpre0 != NULL || tpre1 != NULL) {
+        return 0;
+    }
+
+    fp4_dequant_to_bf16(w0_bf16,
+                        (const uint8_t *)tw0->data,
+                        tws0 ? (const uint8_t *)tws0->data : NULL,
+                        decoder_scalar_read_cached(tws20, 1.0f),
+                        N, K);
+    fp4_dequant_to_bf16(w1_bf16,
+                        (const uint8_t *)tw1->data,
+                        tws1 ? (const uint8_t *)tws1->data : NULL,
+                        decoder_scalar_read_cached(tws21, 1.0f),
+                        N, K);
+
+    bf16_linear(handle, out_packed, x, dequant_buf, NULL, M, 2 * N, K);
+    return 1;
 }
 
 static void get_paged_layer_cache(
@@ -1731,23 +1775,38 @@ void decoder_decode_step_batched(
         tw = wget(ws, w);
         rmsnorm(bd_hidden_batch, bd_hidden_batch, (__nv_bfloat16 *)tw->data, 1e-5f, num_seqs, hidden_dim);
 
-        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight", layer);
-        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
-        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
-        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
-        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_gate_batch, dequant_buf, bd_hidden_batch, ws,
-                 w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
+        {
+            char gate_w[256], gate_ws[256], gate_ws2[256], gate_in[256], gate_pre[256];
+            char up_w[256], up_ws[256], up_ws2[256], up_in[256], up_pre[256];
+            int fused_gate_up = 0;
 
-        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight", layer);
-        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
-        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
-        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
-        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_up_batch, dequant_buf, bd_hidden_batch, ws,
-                 w, ws_n, ws2, in_s, pre, num_seqs, ffn_dim, hidden_dim, true);
+            snprintf(gate_w,   sizeof(gate_w),   "language_model.model.layers.%d.mlp.gate_proj.weight", layer);
+            snprintf(gate_ws,  sizeof(gate_ws),  "language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
+            snprintf(gate_ws2, sizeof(gate_ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+            snprintf(gate_in,  sizeof(gate_in),  "language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
+            snprintf(gate_pre, sizeof(gate_pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
 
-        silu_elementwise_mul(bd_gate_batch, bd_up_batch, num_seqs * ffn_dim);
+            snprintf(up_w,   sizeof(up_w),   "language_model.model.layers.%d.mlp.up_proj.weight", layer);
+            snprintf(up_ws,  sizeof(up_ws),  "language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
+            snprintf(up_ws2, sizeof(up_ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+            snprintf(up_in,  sizeof(up_in),  "language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
+            snprintf(up_pre, sizeof(up_pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+
+            fused_gate_up = fp4_proj_pair_same_input(handle, bd_gate_up_packed, dequant_buf,
+                                                     bd_hidden_batch, ws,
+                                                     gate_w, gate_ws, gate_ws2, gate_pre,
+                                                     up_w, up_ws, up_ws2, up_pre,
+                                                     num_seqs, ffn_dim, hidden_dim);
+            if (fused_gate_up) {
+                silu_mul_split_packed(bd_gate_batch, bd_gate_up_packed, num_seqs, ffn_dim);
+            } else {
+                fp4_proj(handle, bd_gate_batch, dequant_buf, bd_hidden_batch, ws,
+                         gate_w, gate_ws, gate_ws2, gate_in, gate_pre, num_seqs, ffn_dim, hidden_dim, true);
+                fp4_proj(handle, bd_up_batch, dequant_buf, bd_hidden_batch, ws,
+                         up_w, up_ws, up_ws2, up_in, up_pre, num_seqs, ffn_dim, hidden_dim, true);
+                silu_elementwise_mul(bd_gate_batch, bd_up_batch, num_seqs * ffn_dim);
+            }
+        }
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight", layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);

@@ -667,6 +667,29 @@ void bf16_linear_gelu(cublasHandle_t handle,
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void silu_mul_split_packed_kernel(__nv_bfloat16 *out,
+                                             const __nv_bfloat16 *packed_gate_up,
+                                             int M, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= M * N) return;
+    int m = idx / N;
+    int n = idx % N;
+    const __nv_bfloat16 *row = packed_gate_up + (size_t)m * (2 * N);
+    float gate = __bfloat162float(row[n]);
+    float up = __bfloat162float(row[N + n]);
+    float sig = 1.0f / (1.0f + expf(-gate));
+    out[idx] = __float2bfloat16((gate * sig) * up);
+}
+
+void silu_mul_split_packed(__nv_bfloat16 *out,
+                           const __nv_bfloat16 *packed_gate_up,
+                           int M, int N) {
+    int blockSize = 256;
+    int gridSize = (M * N + blockSize - 1) / blockSize;
+    silu_mul_split_packed_kernel<<<gridSize, blockSize>>>(out, packed_gate_up, M, N);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 /* ============================================================================
  * FP4 Linear: FP4 weight GEMM
  * ============================================================================ */
