@@ -549,6 +549,37 @@ __global__ void rope_transpose_q_kernel(
     dst_head[d + half_dim] = __float2bfloat16(v0 * sin_t + v1 * cos_t);
 }
 
+/* Apply RoPE in-place to a batched decode tensor laid out as
+ * [num_seqs, heads, head_dim], one token per sequence, using per-seq positions. */
+__global__ void rope_batched_single_token_kernel(
+    __nv_bfloat16 *tensor,
+    const int *positions,
+    int num_seqs,
+    int n_heads,
+    int head_dim)
+{
+    int half_dim = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_seqs * n_heads * half_dim;
+    if (idx >= total) return;
+
+    int seq = idx / (n_heads * half_dim);
+    int head = (idx / half_dim) % n_heads;
+    int d = idx % half_dim;
+    int pos = positions[seq];
+    float inv_freq = 1.0f / powf(10000.0f, (2.0f * d) / head_dim);
+    float theta = pos * inv_freq;
+    float cos_t = cosf(theta);
+    float sin_t = sinf(theta);
+
+    __nv_bfloat16 *base = tensor + (size_t)seq * n_heads * head_dim + head * head_dim;
+    float v0 = __bfloat162float(base[d]);
+    float v1 = __bfloat162float(base[d + half_dim]);
+
+    base[d] = __float2bfloat16(v0 * cos_t - v1 * sin_t);
+    base[d + half_dim] = __float2bfloat16(v0 * sin_t + v1 * cos_t);
+}
+
 /* Merge [n_heads, seq, head_dim] → [seq, n_heads*head_dim] */
 __global__ void merge_attn_heads_kernel(
     __nv_bfloat16 *dst, const __nv_bfloat16 *src,
@@ -1621,9 +1652,11 @@ void decoder_decode_step_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
         fp4_proj(handle, bd_batched_query, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
-        for (int seq = 0; seq < num_seqs; seq++) {
-            rope_decoder(bd_batched_query + (size_t)seq * hidden_dim, NULL,
-                         h_seq_lens[seq], 1, num_heads, 0, head_dim);
+        {
+            int total_q_pairs = num_seqs * num_heads * (head_dim / 2);
+            rope_batched_single_token_kernel<<<(total_q_pairs + 255) / 256, 256>>>(
+                bd_batched_query, d_seq_lens, num_seqs, num_heads, head_dim);
+            CUDA_CHECK(cudaGetLastError());
         }
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight", layer);
@@ -1633,9 +1666,11 @@ void decoder_decode_step_batched(
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
         fp4_proj(handle, bd_batched_k, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
-        for (int seq = 0; seq < num_seqs; seq++) {
-            rope_decoder(NULL, bd_batched_k + (size_t)seq * kv_hidden,
-                         h_seq_lens[seq], 1, 0, num_kv_heads, head_dim);
+        {
+            int total_k_pairs = num_seqs * num_kv_heads * (head_dim / 2);
+            rope_batched_single_token_kernel<<<(total_k_pairs + 255) / 256, 256>>>(
+                bd_batched_k, d_seq_lens, num_seqs, num_kv_heads, head_dim);
+            CUDA_CHECK(cudaGetLastError());
         }
         if (profiling_enabled) {
             qkv_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
