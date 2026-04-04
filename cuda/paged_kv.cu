@@ -41,6 +41,14 @@ static __device__ __forceinline__ float block_reduce_sum(float val)
     return shared[0];
 }
 
+static __device__ __forceinline__ float warp_reduce_sum_f32(float val)
+{
+    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xFFFFFFFF, val, offset);
+    }
+    return val;
+}
+
 static __device__ __forceinline__ size_t paged_kv_offset(
     int physical_block,
     int token_offset,
@@ -182,6 +190,128 @@ __global__ void paged_decode_attention_kernel(
     }
 }
 
+__global__ void paged_decode_attention_grouped_kernel(
+    bf16_t *out,
+    const bf16_t *query,
+    const bf16_t *key_cache,
+    const bf16_t *value_cache,
+    const int *block_tables,
+    const int *seq_lens,
+    int num_seqs,
+    int num_q_heads,
+    int num_kv_heads,
+    int head_dim,
+    int block_size,
+    int max_blocks_per_seq,
+    float scale)
+{
+    int kv_head = blockIdx.x;
+    int seq_idx = blockIdx.y;
+    int tid = threadIdx.x;
+    int q_per_kv = num_q_heads / num_kv_heads;
+    int threads_per_group = head_dim;
+    int q_sub = tid / threads_per_group;
+    int dim = tid % threads_per_group;
+    int q_head = kv_head * q_per_kv + q_sub;
+    int lane = dim & (WARP_SIZE - 1);
+    int warp_in_group = dim / WARP_SIZE;
+
+    __shared__ float sh_k[256];
+    __shared__ float sh_v[256];
+    __shared__ float sh_group_warp_sums[64];
+    __shared__ float sh_score[16];
+    __shared__ float sh_prev_scale[16];
+    __shared__ float sh_score_scale[16];
+    __shared__ float sh_running_sum[16];
+    __shared__ float sh_running_max[16];
+    __shared__ float sh_inv_sum[16];
+
+    if (seq_idx >= num_seqs || kv_head >= num_kv_heads || q_sub >= q_per_kv) return;
+
+    int seq_len = seq_lens[seq_idx];
+    bf16_t *out_ptr = out + ((size_t)seq_idx * num_q_heads + q_head) * head_dim;
+    if (seq_len <= 0) {
+        out_ptr[dim] = __float2bfloat16(0.0f);
+        return;
+    }
+
+    const bf16_t *q_ptr = query + ((size_t)seq_idx * num_q_heads + q_head) * head_dim;
+    const int *block_table = block_tables + (size_t)seq_idx * max_blocks_per_seq;
+    float q_cached = __bfloat162float(q_ptr[dim]);
+    float running_max = NEG_INF_F;
+    float running_sum = 0.0f;
+    float acc = 0.0f;
+    int num_blocks = (seq_len + block_size - 1) / block_size;
+
+    for (int logical_block = 0; logical_block < num_blocks; logical_block++) {
+        int physical_block = block_table[logical_block];
+        int block_token_base = logical_block * block_size;
+        int block_token_count = seq_len - block_token_base;
+        if (block_token_count > block_size) {
+            block_token_count = block_size;
+        }
+
+        for (int token_offset = 0; token_offset < block_token_count; token_offset++) {
+            if (q_sub == 0 && dim < head_dim) {
+                if (physical_block >= 0) {
+                    size_t cache_idx = paged_kv_offset(physical_block, token_offset, kv_head, dim,
+                                                       block_size, num_kv_heads, head_dim);
+                    sh_k[dim] = __bfloat162float(key_cache[cache_idx]);
+                    sh_v[dim] = __bfloat162float(value_cache[cache_idx]);
+                } else {
+                    sh_k[dim] = 0.0f;
+                    sh_v[dim] = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            float partial = (physical_block >= 0) ? (q_cached * sh_k[dim]) : 0.0f;
+            partial = warp_reduce_sum_f32(partial);
+            if (lane == 0) {
+                sh_group_warp_sums[q_sub * 4 + warp_in_group] = partial;
+            }
+            __syncthreads();
+
+            if (warp_in_group == 0) {
+                float score = (lane < 4) ? sh_group_warp_sums[q_sub * 4 + lane] : 0.0f;
+                score = warp_reduce_sum_f32(score) * scale;
+                if (lane == 0) {
+                    sh_score[q_sub] = (physical_block >= 0) ? score : NEG_INF_F;
+                }
+            }
+            __syncthreads();
+
+            if (dim == 0) {
+                float score_val = sh_score[q_sub];
+                float new_max = fmaxf(running_max, score_val);
+                float prev_scale = (running_max == NEG_INF_F) ? 0.0f : expf(running_max - new_max);
+                float score_scale = (score_val == NEG_INF_F) ? 0.0f : expf(score_val - new_max);
+                sh_prev_scale[q_sub] = prev_scale;
+                sh_score_scale[q_sub] = score_scale;
+                sh_running_sum[q_sub] = running_sum * prev_scale + score_scale;
+                sh_running_max[q_sub] = new_max;
+            }
+            __syncthreads();
+
+            if (physical_block >= 0) {
+                acc = acc * sh_prev_scale[q_sub] + sh_score_scale[q_sub] * sh_v[dim];
+            } else {
+                acc *= sh_prev_scale[q_sub];
+            }
+
+            running_sum = sh_running_sum[q_sub];
+            running_max = sh_running_max[q_sub];
+            __syncthreads();
+        }
+    }
+
+    if (dim == 0) {
+        sh_inv_sum[q_sub] = 1.0f / (running_sum + 1e-9f);
+    }
+    __syncthreads();
+    out_ptr[dim] = __float2bfloat16(acc * sh_inv_sum[q_sub]);
+}
+
 extern "C" void reshape_and_cache(
     uint16_t *key_cache,
     uint16_t *value_cache,
@@ -223,22 +353,43 @@ extern "C" void paged_decode_attention(
     int block_size,
     int max_blocks_per_seq)
 {
-    dim3 grid(num_q_heads, num_seqs);
-    int block = 128;
     float scale = 1.0f / sqrtf((float)head_dim);
+    int q_per_kv = num_q_heads / num_kv_heads;
 
-    paged_decode_attention_kernel<<<grid, block>>>(
-        (bf16_t *)out,
-        (const bf16_t *)query,
-        (const bf16_t *)key_cache,
-        (const bf16_t *)value_cache,
-        block_tables,
-        seq_lens,
-        num_seqs,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        block_size,
-        max_blocks_per_seq,
-        scale);
+    if (head_dim <= 256 && q_per_kv <= 16 && head_dim % WARP_SIZE == 0 &&
+        head_dim * q_per_kv <= 1024) {
+        dim3 grid(num_kv_heads, num_seqs);
+        int block = head_dim * q_per_kv;
+        paged_decode_attention_grouped_kernel<<<grid, block>>>(
+            (bf16_t *)out,
+            (const bf16_t *)query,
+            (const bf16_t *)key_cache,
+            (const bf16_t *)value_cache,
+            block_tables,
+            seq_lens,
+            num_seqs,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            max_blocks_per_seq,
+            scale);
+    } else {
+        dim3 grid(num_q_heads, num_seqs);
+        int block = 128;
+        paged_decode_attention_kernel<<<grid, block>>>(
+            (bf16_t *)out,
+            (const bf16_t *)query,
+            (const bf16_t *)key_cache,
+            (const bf16_t *)value_cache,
+            block_tables,
+            seq_lens,
+            num_seqs,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            block_size,
+            max_blocks_per_seq,
+            scale);
+    }
 }
