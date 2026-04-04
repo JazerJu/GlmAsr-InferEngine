@@ -98,6 +98,11 @@ void softmax_inplace(__nv_bfloat16 *data, int rows, int cols);
 void encoder_forward(cublasHandle_t handle, const WeightStore *ws,
                      __nv_bfloat16 *hidden, int seq_len,
                      const ModelConfig *cfg);
+void encoder_forward_packed(cublasHandle_t handle, const WeightStore *ws,
+                            __nv_bfloat16 *hidden, int total_rows,
+                            int num_seqs, const int *seq_lens,
+                            const int *seq_offsets,
+                            const ModelConfig *cfg);
 
 void decoder_prefill(cublasHandle_t handle, const WeightStore *ws,
                      __nv_bfloat16 *hidden, int seq_len,

@@ -93,6 +93,11 @@ extern int nvfp4_linear(void *handle,
 extern void encoder_forward(void *handle, const void *ws,
                             uint16_t *hidden, int seq_len,
                             const void *cfg);
+extern void encoder_forward_packed(void *handle, const void *ws,
+                                   uint16_t *hidden, int total_rows,
+                                   int num_seqs, const int *seq_lens,
+                                   const int *seq_offsets,
+                                   const void *cfg);
 
 extern void encoder_scratch_profile_reset(void);
 extern void encoder_scratch_profile_get(ScratchProfileStats *out_stats);
