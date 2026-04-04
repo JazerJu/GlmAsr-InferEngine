@@ -612,6 +612,9 @@ static void gqa_attention(
     const float a1 = 1.0f,    b1 = 0.0f;
     int q_ratio = q_heads / kv_heads;
     int n_kv = key_len * head_dim;
+    long long stride_q = (long long)query_len * head_dim;
+    long long stride_score = (long long)query_len * key_len;
+    long long stride_out = (long long)query_len * head_dim;
 
     /* ---------- Q @ K^T ---------- */
     for (int kv_h = 0; kv_h < kv_heads; kv_h++) {
@@ -619,40 +622,38 @@ static void gqa_attention(
             d_dec_kv_buf, k_cache, key_len, kv_heads, head_dim, kv_h);
         CUDA_CHECK(cudaGetLastError());
 
+        int h_base = kv_h * q_ratio;
+        __nv_bfloat16 *Q_base = q_buf + (size_t)h_base * query_len * head_dim;
+        __nv_bfloat16 *score_base = d_dec_qk_buf + (size_t)h_base * query_len * key_len;
+
+        /*
+         * score_h[query_len, key_len] = Q_h[query_len, head_dim] @ K_h^T[head_dim, key_len]
+         * Process all query heads that share the same KV head in one strided batched GEMM.
+         */
+        cublasStatus_t st = cublasGemmStridedBatchedEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            key_len, query_len, head_dim,
+            &alpha,
+            d_dec_kv_buf, CUDA_R_16BF, head_dim, 0,
+            Q_base,      CUDA_R_16BF, head_dim, stride_q,
+            &beta,
+            score_base,  CUDA_R_16BF, key_len, stride_score,
+            q_ratio, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cuBLAS Q@K^T failed kv_head=%d: %d\n", kv_h, st);
+            exit(1);
+        }
+
         for (int q_sub = 0; q_sub < q_ratio; q_sub++) {
-            int h = kv_h * q_ratio + q_sub;
-            __nv_bfloat16 *Q_h     = q_buf + (size_t)h * query_len * head_dim;
-            __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
-
-            /*
-             * score_h[query_len, key_len] = Q_h[query_len, head_dim] @ K_h^T[head_dim, key_len]
-             * cuBLAS (col-major):  C^T = K^T @ Q → N, M, K: key_len, query_len, head_dim
-             *   op_A=T (transpose K [key_len,head_dim] → [head_dim,key_len])
-             *   op_B=N (Q [query_len,head_dim])
-             */
-            cublasStatus_t st = cublasGemmEx(
-                handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                key_len, query_len, head_dim,
-                &alpha,
-                d_dec_kv_buf, CUDA_R_16BF, head_dim,
-                Q_h,          CUDA_R_16BF, head_dim,
-                &beta,
-                score_h,      CUDA_R_16BF, key_len,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                fprintf(stderr, "cuBLAS Q@K^T failed head=%d: %d\n", h, st);
-                exit(1);
-            }
-
+            __nv_bfloat16 *score_h = score_base + (size_t)q_sub * query_len * key_len;
             if (causal) {
                 int n_score = query_len * key_len;
                 causal_mask_kernel<<<(n_score+255)/256, 256>>>(
                     score_h, query_len, key_len, q_offset);
                 CUDA_CHECK(cudaGetLastError());
             }
-
-            softmax_inplace(score_h, query_len, key_len);
         }
+        softmax_inplace(score_base, q_ratio * query_len, key_len);
     }
 
     /* ---------- score @ V ---------- */
@@ -661,31 +662,26 @@ static void gqa_attention(
             d_dec_kv_buf, v_cache, key_len, kv_heads, head_dim, kv_h);
         CUDA_CHECK(cudaGetLastError());
 
-        for (int q_sub = 0; q_sub < q_ratio; q_sub++) {
-            int h = kv_h * q_ratio + q_sub;
-            __nv_bfloat16 *score_h = d_dec_qk_buf + (size_t)h * query_len * key_len;
-            __nv_bfloat16 *out_h   = d_dec_attn_buf + (size_t)h * query_len * head_dim;
+        int h_base = kv_h * q_ratio;
+        __nv_bfloat16 *score_base = d_dec_qk_buf + (size_t)h_base * query_len * key_len;
+        __nv_bfloat16 *out_base = d_dec_attn_buf + (size_t)h_base * query_len * head_dim;
 
-            /*
-             * out_h[query_len, head_dim] = score_h[query_len, key_len] @ V_h[key_len, head_dim]
-             * cuBLAS (col-major): C^T = V^T @ score^T
-             *   op_A=N (V [key_len,head_dim] as col-major [head_dim,key_len])
-             *   op_B=N (score [query_len,key_len] as col-major [key_len,query_len])
-             *   m=head_dim, n=query_len, k=key_len
-             */
-            cublasStatus_t st = cublasGemmEx(
-                handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                head_dim, query_len, key_len,
-                &a1,
-                d_dec_kv_buf, CUDA_R_16BF, head_dim,
-                score_h,      CUDA_R_16BF, key_len,
-                &b1,
-                out_h,        CUDA_R_16BF, head_dim,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            if (st != CUBLAS_STATUS_SUCCESS) {
-                fprintf(stderr, "cuBLAS score@V failed head=%d: %d\n", h, st);
-                exit(1);
-            }
+        /*
+         * out_h[query_len, head_dim] = score_h[query_len, key_len] @ V_h[key_len, head_dim]
+         * Reuse the same V head across all query heads mapped to this KV head.
+         */
+        cublasStatus_t st = cublasGemmStridedBatchedEx(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            head_dim, query_len, key_len,
+            &a1,
+            d_dec_kv_buf, CUDA_R_16BF, head_dim, 0,
+            score_base,  CUDA_R_16BF, key_len, stride_score,
+            &b1,
+            out_base,    CUDA_R_16BF, head_dim, stride_out,
+            q_ratio, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr, "cuBLAS score@V failed kv_head=%d: %d\n", kv_h, st);
+            exit(1);
         }
     }
 
