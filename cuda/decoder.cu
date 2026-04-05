@@ -33,6 +33,7 @@ static __nv_bfloat16 *d_dec_hidden_buf= NULL; /* [token_capacity, ffn_dim] also 
 static __nv_bfloat16 *d_dec_residual  = NULL; /* [token_capacity, hidden_dim]      */
 static __nv_bfloat16 *d_dec_gate_buf  = NULL; /* [token_capacity, ffn_dim]         */
 static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [token_capacity, ffn_dim]         */
+static __nv_bfloat16 *d_dec_gate_up_packed = NULL; /* [token_capacity, 2 * ffn_dim]   */
 static bool dec_buffers_allocated = false;
 static ScratchProfileStats decoder_scratch_stats = {};
 static DecodeKernelProfileStats decoder_decode_kernel_stats = {};
@@ -353,6 +354,8 @@ static void allocate_decoder_buffers(int token_capacity, int attn_max_seq,
     decoder_note_alloc(gate_bytes);
     CUDA_CHECK(cudaMalloc(&d_dec_up_buf, gate_bytes));
     decoder_note_alloc(gate_bytes);
+    CUDA_CHECK(cudaMalloc(&d_dec_gate_up_packed, gate_bytes * 2));
+    decoder_note_alloc(gate_bytes * 2);
 
     dec_buffers_allocated = true;
 }
@@ -401,6 +404,8 @@ static void free_decoder_buffers()
     decoder_note_free(gate_bytes);
     cudaFree(d_dec_up_buf);     d_dec_up_buf = NULL;
     decoder_note_free(gate_bytes);
+    cudaFree(d_dec_gate_up_packed); d_dec_gate_up_packed = NULL;
+    decoder_note_free(gate_bytes * 2);
 
     decoder_q_bytes = 0;
     decoder_kv_bytes = 0;
@@ -1234,23 +1239,37 @@ void decoder_prefill_paged_batched(
         tw = wget(ws, w);
         rmsnorm(layer_out, layer_out, (__nv_bfloat16 *)tw->data, 1e-5f, total_tokens, hidden_dim);
 
-        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.gate_proj.weight",     layer);
-        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
-        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
-        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
-        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        linear_proj(handle, d_dec_gate_buf, scratch.weight0, scratch.aux, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, total_tokens, ffn_dim, hidden_dim, true);
+        {
+            char gate_w[256], gate_ws[256], gate_ws2[256], gate_in[256], gate_pre[256];
+            char up_w[256], up_ws[256], up_ws2[256], up_in[256], up_pre[256];
+            int fused_gate_up = 0;
 
-        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
-        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
-        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
-        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
-        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, total_tokens, ffn_dim, hidden_dim, true);
+            snprintf(gate_w,   sizeof(gate_w),   "language_model.model.layers.%d.mlp.gate_proj.weight", layer);
+            snprintf(gate_ws,  sizeof(gate_ws),  "language_model.model.layers.%d.mlp.gate_proj.weight_scale", layer);
+            snprintf(gate_ws2, sizeof(gate_ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
+            snprintf(gate_in,  sizeof(gate_in),  "language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
+            snprintf(gate_pre, sizeof(gate_pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
 
-        silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, total_tokens * ffn_dim);
+            snprintf(up_w,   sizeof(up_w),   "language_model.model.layers.%d.mlp.up_proj.weight", layer);
+            snprintf(up_ws,  sizeof(up_ws),  "language_model.model.layers.%d.mlp.up_proj.weight_scale", layer);
+            snprintf(up_ws2, sizeof(up_ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
+            snprintf(up_in,  sizeof(up_in),  "language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
+            snprintf(up_pre, sizeof(up_pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+
+            fused_gate_up = linear_proj_pair_same_input(handle, d_dec_gate_up_packed, scratch.weight0, layer_out, ws,
+                                                     gate_w, gate_ws, gate_ws2, gate_pre,
+                                                     up_w, up_ws, up_ws2, up_pre,
+                                                     total_tokens, ffn_dim, hidden_dim);
+            if (fused_gate_up) {
+                silu_mul_split_packed(d_dec_gate_buf, d_dec_gate_up_packed, total_tokens, ffn_dim);
+            } else {
+                linear_proj(handle, d_dec_gate_buf, scratch.weight0, scratch.aux, layer_out, ws,
+                         gate_w, gate_ws, gate_ws2, gate_in, gate_pre, total_tokens, ffn_dim, hidden_dim, true);
+                linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
+                         up_w, up_ws, up_ws2, up_in, up_pre, total_tokens, ffn_dim, hidden_dim, true);
+                silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, total_tokens * ffn_dim);
+            }
+        }
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.down_proj.weight",     layer);
         snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.mlp.down_proj.weight_scale", layer);
