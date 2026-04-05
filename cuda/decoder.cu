@@ -183,7 +183,7 @@ static DecoderLinearScratchPlan decoder_make_linear_scratch_plan(__nv_bfloat16 *
     size_t weight_elems = (size_t)cfg->dec_ffn * (size_t)cfg->dec_hidden;
 
     plan.weight0 = base;
-    plan.aux = base + weight_elems;
+    plan.aux = (base != NULL) ? (base + weight_elems) : NULL;
     plan.weight_capacity_elems = weight_elems;
     plan.aux_capacity_elems = weight_elems;
     return plan;

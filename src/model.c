@@ -50,6 +50,15 @@ static int64_t parse_nested_int(const char *p, const char *key, const char **end
     return 0;
 }
 
+static int model_decoder_needs_fp4_scratch(const WeightStore *ws)
+{
+    const Tensor *probe = ws_get_const(ws, "language_model.model.layers.0.self_attn.q_proj.weight");
+    if (probe == NULL) {
+        return 1;
+    }
+    return probe->dtype == DTYPE_UINT8;
+}
+
 void model_config_from_json(const char *path, ModelConfig *cfg) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -169,20 +178,27 @@ int model_load(Model *m, const char *model_dir) {
     cublasCreate(&handle);
     m->cublas = (void*)handle;
 
-    /* Linear scratch planner:
-     * - weight0 scratch: one decoder FFN-sized bf16 weight tile
-     * - aux scratch: reused as either weight1 (for fused gate+up) or prequant activations */
-    m->dequant_weight_scratch_elems = (size_t)m->cfg.dec_ffn * (size_t)m->cfg.dec_hidden;
-    m->dequant_aux_scratch_elems = m->dequant_weight_scratch_elems;
-    size_t dequant_size = (m->dequant_weight_scratch_elems +
-                           m->dequant_aux_scratch_elems) * sizeof(bf16_t);
-    cudaMalloc(&m->dequant_buf.data, dequant_size);
+    /* Decoder FP4 scratch is only needed for packed-FP4 decoder weights.
+     * Pure BF16 decoder checkpoints can skip this arena entirely. */
+    m->dequant_buf.data = NULL;
     m->dequant_buf.dtype = DTYPE_BF16;
     m->dequant_buf.ndim = 2;
-    m->dequant_buf.shape[0] = (int64_t)(m->dequant_weight_scratch_elems +
-                                        m->dequant_aux_scratch_elems);
+    m->dequant_buf.shape[0] = 0;
     m->dequant_buf.shape[1] = 1;
-    m->dequant_buf.nbytes = dequant_size;
+    m->dequant_buf.nbytes = 0;
+    m->dequant_weight_scratch_elems = 0;
+    m->dequant_aux_scratch_elems = 0;
+
+    if (model_decoder_needs_fp4_scratch(&m->ws)) {
+        m->dequant_weight_scratch_elems = (size_t)m->cfg.dec_ffn * (size_t)m->cfg.dec_hidden;
+        m->dequant_aux_scratch_elems = m->dequant_weight_scratch_elems;
+        size_t dequant_size = (m->dequant_weight_scratch_elems +
+                               m->dequant_aux_scratch_elems) * sizeof(bf16_t);
+        cudaMalloc(&m->dequant_buf.data, dequant_size);
+        m->dequant_buf.shape[0] = (int64_t)(m->dequant_weight_scratch_elems +
+                                            m->dequant_aux_scratch_elems);
+        m->dequant_buf.nbytes = dequant_size;
+    }
 
     /* Allocate KV cache: max 1024 tokens (legacy contiguous) */
     kv_cache_alloc(&m->kv, &m->cfg, 1024);
