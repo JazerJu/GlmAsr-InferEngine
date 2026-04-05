@@ -627,6 +627,45 @@ __global__ void split_packed_halves_kernel(
     dst1[(size_t)row * cols + col] = row_ptr[cols + col];
 }
 
+__global__ void split_packed_kv_rope_single_token_kernel(
+    __nv_bfloat16 *k_dst,
+    __nv_bfloat16 *v_dst,
+    const __nv_bfloat16 *src,
+    const int *positions,
+    int rows,
+    int num_kv_heads,
+    int head_dim)
+{
+    int half_dim = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * num_kv_heads * half_dim;
+    if (idx >= total) return;
+
+    int row = idx / (num_kv_heads * half_dim);
+    int head = (idx / half_dim) % num_kv_heads;
+    int d = idx % half_dim;
+    int pos = positions[row];
+    int kv_hidden = num_kv_heads * head_dim;
+    float inv_freq = 1.0f / powf(10000.0f, (2.0f * d) / head_dim);
+    float theta = pos * inv_freq;
+    float cos_t = cosf(theta);
+    float sin_t = sinf(theta);
+
+    const __nv_bfloat16 *row_ptr = src + (size_t)row * (2 * kv_hidden);
+    const __nv_bfloat16 *k_src = row_ptr + head * head_dim;
+    const __nv_bfloat16 *v_src = row_ptr + kv_hidden + head * head_dim;
+    __nv_bfloat16 *k_out = k_dst + (size_t)row * kv_hidden + head * head_dim;
+    __nv_bfloat16 *v_out = v_dst + (size_t)row * kv_hidden + head * head_dim;
+
+    float k0 = __bfloat162float(k_src[d]);
+    float k1 = __bfloat162float(k_src[d + half_dim]);
+    k_out[d] = __float2bfloat16(k0 * cos_t - k1 * sin_t);
+    k_out[d + half_dim] = __float2bfloat16(k0 * sin_t + k1 * cos_t);
+
+    v_out[d] = v_src[d];
+    v_out[d + half_dim] = v_src[d + half_dim];
+}
+
 /* Merge [n_heads, seq, head_dim] → [seq, n_heads*head_dim] */
 __global__ void merge_attn_heads_kernel(
     __nv_bfloat16 *dst, const __nv_bfloat16 *src,
@@ -1815,22 +1854,22 @@ void decoder_decode_step_batched(
                                                    v_w, v_ws, v_ws2, v_pre,
                                                    num_seqs, kv_hidden, hidden_dim);
             if (fused_kv) {
-                int total_kv = num_seqs * kv_hidden;
-                split_packed_halves_kernel<<<(total_kv + 255) / 256, 256>>>(
-                    bd_batched_k, bd_batched_v, bd_gate_up_packed, num_seqs, kv_hidden);
+                int total_k_pairs = num_seqs * num_kv_heads * (head_dim / 2);
+                split_packed_kv_rope_single_token_kernel<<<(total_k_pairs + 255) / 256, 256>>>(
+                    bd_batched_k, bd_batched_v, bd_gate_up_packed, d_seq_lens, num_seqs, num_kv_heads, head_dim);
                 CUDA_CHECK(cudaGetLastError());
             } else {
                 linear_proj(handle, bd_batched_k, scratch.weight0, scratch.aux, bd_hidden_batch, ws,
                          k_w, k_ws, k_ws2, k_in, k_pre, num_seqs, kv_hidden, hidden_dim, true);
                 linear_proj(handle, bd_batched_v, scratch.weight0, scratch.aux, bd_hidden_batch, ws,
                          v_w, v_ws, v_ws2, v_in, v_pre, num_seqs, kv_hidden, hidden_dim, true);
+                {
+                    int total_k_pairs = num_seqs * num_kv_heads * (head_dim / 2);
+                    rope_batched_single_token_kernel<<<(total_k_pairs + 255) / 256, 256>>>(
+                        bd_batched_k, d_seq_lens, num_seqs, num_kv_heads, head_dim);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             }
-        }
-        {
-            int total_k_pairs = num_seqs * num_kv_heads * (head_dim / 2);
-            rope_batched_single_token_kernel<<<(total_k_pairs + 255) / 256, 256>>>(
-                bd_batched_k, d_seq_lens, num_seqs, num_kv_heads, head_dim);
-            CUDA_CHECK(cudaGetLastError());
         }
         if (profiling_enabled) {
             qkv_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
