@@ -73,7 +73,9 @@ extern void silu_mul_split_packed(uint16_t *out,
                                   int M, int N);
 
 extern void fp4_linear(void *handle,
-                       uint16_t *out, uint16_t *dequant_buf,
+                       uint16_t *out,
+                       uint16_t *weight_scratch,
+                       uint16_t *prequant_scratch,
                        const uint16_t *x,
                        const uint8_t *w_packed, const uint8_t *w_scales,
                        float w_global_scale,

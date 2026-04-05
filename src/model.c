@@ -169,16 +169,19 @@ int model_load(Model *m, const char *model_dir) {
     cublasCreate(&handle);
     m->cublas = (void*)handle;
 
-    /* Allocate dequant buffer:
-     * - two FFN-sized dequantized weight matrices for fused gate+up decode experiments
-     * - margin for prequant_tmp: max_seq (1024) * max_dim (6144) * 2 = 12MB */
-    size_t dequant_size = 2 * (size_t)m->cfg.dec_ffn * m->cfg.dec_hidden * sizeof(bf16_t) +
-                          1024 * (size_t)m->cfg.dec_ffn * sizeof(bf16_t);
+    /* Linear scratch planner:
+     * - weight0 scratch: one decoder FFN-sized bf16 weight tile
+     * - aux scratch: reused as either weight1 (for fused gate+up) or prequant activations */
+    m->dequant_weight_scratch_elems = (size_t)m->cfg.dec_ffn * (size_t)m->cfg.dec_hidden;
+    m->dequant_aux_scratch_elems = m->dequant_weight_scratch_elems;
+    size_t dequant_size = (m->dequant_weight_scratch_elems +
+                           m->dequant_aux_scratch_elems) * sizeof(bf16_t);
     cudaMalloc(&m->dequant_buf.data, dequant_size);
     m->dequant_buf.dtype = DTYPE_BF16;
     m->dequant_buf.ndim = 2;
-    m->dequant_buf.shape[0] = m->cfg.dec_ffn;
-    m->dequant_buf.shape[1] = m->cfg.dec_hidden;
+    m->dequant_buf.shape[0] = (int64_t)(m->dequant_weight_scratch_elems +
+                                        m->dequant_aux_scratch_elems);
+    m->dequant_buf.shape[1] = 1;
     m->dequant_buf.nbytes = dequant_size;
 
     /* Allocate KV cache: max 1024 tokens (legacy contiguous) */
@@ -219,6 +222,8 @@ void model_free(Model *m) {
         cudaFree(m->dequant_buf.data);
         m->dequant_buf.data = NULL;
     }
+    m->dequant_weight_scratch_elems = 0;
+    m->dequant_aux_scratch_elems = 0;
 
     /* Free KV cache (legacy) */
     kv_cache_free(&m->kv);

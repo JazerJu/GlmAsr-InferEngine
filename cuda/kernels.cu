@@ -713,7 +713,9 @@ __global__ void apply_prequant_kernel(
 }
 
 void fp4_linear(cublasHandle_t handle,
-                __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
+                __nv_bfloat16 *out,
+                __nv_bfloat16 *weight_scratch,
+                __nv_bfloat16 *prequant_scratch,
                 const __nv_bfloat16 *x,
                 const uint8_t *w_packed, const uint8_t *w_scales,
                 float w_global_scale,
@@ -723,19 +725,14 @@ void fp4_linear(cublasHandle_t handle,
     const __nv_bfloat16 *x_to_use = x;
 
     if (pre_quant_scale != NULL) {
-        /* Write pre-scaled input into dequant_buf after the N*K weight region.
-         * dequant_buf is allocated as dec_ffn*dec_hidden = 6144*2048 elements.
-         * Largest weight region is down_proj: N*K = 2048*6144 (no pre_quant_scale).
-         * For o_proj: N*K = 2048*2048, M*K = seq_len*2048 — total fits in 6144*2048. */
-        __nv_bfloat16 *prequant_tmp = dequant_buf + (size_t)N * K;
         int total = M * K;
-        apply_prequant_kernel<<<(total+255)/256, 256>>>(prequant_tmp, x, pre_quant_scale, M, K);
+        apply_prequant_kernel<<<(total+255)/256, 256>>>(prequant_scratch, x, pre_quant_scale, M, K);
         CUDA_CHECK(cudaGetLastError());
-        x_to_use = prequant_tmp;
+        x_to_use = prequant_scratch;
     }
 
-    fp4_dequant_to_bf16(dequant_buf, w_packed, w_scales, w_global_scale, N, K);
-    bf16_linear(handle, out, x_to_use, dequant_buf, bias, M, N, K);
+    fp4_dequant_to_bf16(weight_scratch, w_packed, w_scales, w_global_scale, N, K);
+    bf16_linear(handle, out, x_to_use, weight_scratch, bias, M, N, K);
 }
 
 /* ============================================================================

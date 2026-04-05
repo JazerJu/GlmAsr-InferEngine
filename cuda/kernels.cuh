@@ -68,7 +68,9 @@ void silu_mul_split_packed(__nv_bfloat16 *out,
                            int M, int N);
 
 void fp4_linear(cublasHandle_t handle,
-                __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
+                __nv_bfloat16 *out,
+                __nv_bfloat16 *weight_scratch,
+                __nv_bfloat16 *prequant_scratch,
                 const __nv_bfloat16 *x,
                 const uint8_t *w_packed, const uint8_t *w_scales,
                 float w_global_scale,
