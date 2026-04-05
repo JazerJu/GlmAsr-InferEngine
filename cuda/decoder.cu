@@ -729,8 +729,8 @@ static inline const Tensor *wget_opt(const WeightStore *ws, const char *name)
     return ws_get_const(ws, name);
 }
 
-/* ---- fp4_linear wrapper with named weight lookup ---- */
-static void fp4_proj(
+/* ---- linear wrapper with named weight lookup ---- */
+static void linear_proj(
     cublasHandle_t handle,
     __nv_bfloat16 *out, __nv_bfloat16 *dequant_buf,
     const __nv_bfloat16 *x,
@@ -748,6 +748,13 @@ static void fp4_proj(
 
     float input_scale = decoder_scalar_read_cached(tin, 1.0f);
     float global_scale = decoder_scalar_read_cached(tws2, 1.0f);
+
+    if (tw->dtype == DTYPE_BF16) {
+        bf16_linear(handle, out, x, (__nv_bfloat16 *)tw->data, NULL, M, N, K);
+        return;
+    }
+
+    CHECK(tw->dtype == DTYPE_UINT8, "Unsupported decoder weight dtype %d for %s", tw->dtype, w_name);
 
     if (use_native_nvfp4 && prefer_nvfp4_cutlass()) {
         compare_nvfp4_once(handle, out, dequant_buf, x,
@@ -783,7 +790,7 @@ static void fp4_proj(
                M, N, K);
 }
 
-static int fp4_proj_pair_same_input(
+static int linear_proj_pair_same_input(
     cublasHandle_t handle,
     __nv_bfloat16 *out_packed,
     __nv_bfloat16 *dequant_buf,
@@ -803,6 +810,10 @@ static int fp4_proj_pair_same_input(
     const Tensor *tpre1 = wget_opt(ws, pre1_name);
     __nv_bfloat16 *w0_bf16 = dequant_buf;
     __nv_bfloat16 *w1_bf16 = dequant_buf + (size_t)N * K;
+
+    if (tw0->dtype != DTYPE_UINT8 || tw1->dtype != DTYPE_UINT8) {
+        return 0;
+    }
 
     if (tpre0 != NULL || tpre1 != NULL) {
         return 0;
@@ -881,7 +892,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         /* 3-4. Fuse Q RoPE + transpose into heads-first layout */
@@ -896,7 +907,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* 6. Apply RoPE to K in [seq, kv_heads, head_dim] */
@@ -908,7 +919,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* 8. Store K, V in cache (layout: [seq, kv_hidden]) */
@@ -935,7 +946,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         /* 11. Residual add */
@@ -957,7 +968,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         /* 14. Up projection */
@@ -966,7 +977,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         /* 15. SiLU(gate) * up */
@@ -978,7 +989,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
 
         /* 17. Residual add */
@@ -1119,7 +1130,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.k_proj.weight",     layer);
@@ -1127,7 +1138,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, kv_hidden, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.v_proj.weight",     layer);
@@ -1135,7 +1146,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, kv_hidden, hidden_dim, true);
         if (profiling_enabled) {
             CUDA_CHECK(cudaEventRecord(phase_start));
@@ -1181,7 +1192,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, hidden_dim, true);
         if (profiling_enabled) {
             attn_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
@@ -1203,7 +1214,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, ffn_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
@@ -1211,7 +1222,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, ffn_dim, hidden_dim, true);
 
         silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, total_tokens * ffn_dim);
@@ -1221,7 +1232,7 @@ void decoder_prefill_paged_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
                  w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, ffn_dim, true);
         if (profiling_enabled) {
             o_proj_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
@@ -1303,7 +1314,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
         int total_q = seq_len * num_heads * (head_dim / 2);
         rope_transpose_q_kernel<<<(total_q+255)/256, 256>>>(
@@ -1316,7 +1327,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
         rope_decoder(NULL, d_dec_k_buf, cached_len, seq_len, 0, num_kv_heads, head_dim);
 
@@ -1326,7 +1337,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         /* Append K, V to cache at position cached_len */
@@ -1356,7 +1367,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -1375,7 +1386,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
@@ -1383,7 +1394,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, seq_len * ffn_dim);
@@ -1393,7 +1404,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -1456,7 +1467,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_hidden_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
         int total_q = seq_len * num_heads * (head_dim / 2);
         rope_transpose_q_kernel<<<(total_q+255)/256, 256>>>(
@@ -1468,7 +1479,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_k_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
         rope_decoder(NULL, d_dec_k_buf, cached_len, seq_len, 0, num_kv_heads, head_dim);
 
@@ -1477,7 +1488,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_v_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, kv_hidden, hidden_dim, true);
 
         get_paged_layer_cache(pool, layer, &k_base, &v_base);
@@ -1500,7 +1511,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_attn_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, hidden_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -1517,7 +1528,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.gate_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.gate_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.gate_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_gate_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         snprintf(w,   sizeof(w),   "language_model.model.layers.%d.mlp.up_proj.weight",     layer);
@@ -1525,7 +1536,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
-        fp4_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
+        linear_proj(handle, d_dec_up_buf, dequant_buf, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
         silu_elementwise_mul(d_dec_gate_buf, d_dec_up_buf, seq_len * ffn_dim);
@@ -1535,7 +1546,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
+        linear_proj(handle, layer_out, dequant_buf, d_dec_gate_buf, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, hidden_dim, ffn_dim, true);
 
         residual_add(layer_out, layer_out, d_dec_residual, n);
@@ -1691,7 +1702,7 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_batched_query, dequant_buf, bd_hidden_batch, ws,
+        linear_proj(handle, bd_batched_query, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
         {
             int total_q_pairs = num_seqs * num_heads * (head_dim / 2);
@@ -1705,7 +1716,7 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.k_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.k_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.k_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_batched_k, dequant_buf, bd_hidden_batch, ws,
+        linear_proj(handle, bd_batched_k, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
         {
             int total_k_pairs = num_seqs * num_kv_heads * (head_dim / 2);
@@ -1725,7 +1736,7 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.v_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_batched_v, dequant_buf, bd_hidden_batch, ws,
+        linear_proj(handle, bd_batched_v, dequant_buf, bd_hidden_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, kv_hidden, hidden_dim, true);
 
         get_paged_layer_cache(pool, layer, &k_base, &v_base);
@@ -1756,7 +1767,7 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.o_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.o_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.o_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_hidden_batch, dequant_buf, bd_batched_attn, ws,
+        linear_proj(handle, bd_hidden_batch, dequant_buf, bd_batched_attn, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, hidden_dim, true);
         if (profiling_enabled) {
             o_proj_ns_total += decoder_cuda_event_elapsed_ns(phase_start, phase_stop);
@@ -1789,7 +1800,7 @@ void decoder_decode_step_batched(
             snprintf(up_in,  sizeof(up_in),  "language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
             snprintf(up_pre, sizeof(up_pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
 
-            fused_gate_up = fp4_proj_pair_same_input(handle, bd_gate_up_packed, dequant_buf,
+            fused_gate_up = linear_proj_pair_same_input(handle, bd_gate_up_packed, dequant_buf,
                                                      bd_hidden_batch, ws,
                                                      gate_w, gate_ws, gate_ws2, gate_pre,
                                                      up_w, up_ws, up_ws2, up_pre,
@@ -1797,9 +1808,9 @@ void decoder_decode_step_batched(
             if (fused_gate_up) {
                 silu_mul_split_packed(bd_gate_batch, bd_gate_up_packed, num_seqs, ffn_dim);
             } else {
-                fp4_proj(handle, bd_gate_batch, dequant_buf, bd_hidden_batch, ws,
+                linear_proj(handle, bd_gate_batch, dequant_buf, bd_hidden_batch, ws,
                          gate_w, gate_ws, gate_ws2, gate_in, gate_pre, num_seqs, ffn_dim, hidden_dim, true);
-                fp4_proj(handle, bd_up_batch, dequant_buf, bd_hidden_batch, ws,
+                linear_proj(handle, bd_up_batch, dequant_buf, bd_hidden_batch, ws,
                          up_w, up_ws, up_ws2, up_in, up_pre, num_seqs, ffn_dim, hidden_dim, true);
                 silu_elementwise_mul(bd_gate_batch, bd_up_batch, num_seqs * ffn_dim);
             }
@@ -1810,7 +1821,7 @@ void decoder_decode_step_batched(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.down_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.down_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.down_proj.pre_quant_scale", layer);
-        fp4_proj(handle, bd_hidden_batch, dequant_buf, bd_gate_batch, ws,
+        linear_proj(handle, bd_hidden_batch, dequant_buf, bd_gate_batch, ws,
                  w, ws_n, ws2, in_s, pre, num_seqs, hidden_dim, ffn_dim, true);
 
         residual_add(bd_hidden_batch, bd_hidden_batch, bd_residual_batch, num_seqs * hidden_dim);
