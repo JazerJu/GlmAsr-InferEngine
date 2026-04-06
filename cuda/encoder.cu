@@ -13,6 +13,7 @@
 #include "../include/types.h"
 
 #define MAX_SEQ_LEN 3000
+#define WARP_SIZE 32
 
 // Device memory for scratch buffers
 static __nv_bfloat16 *d_q_buf = NULL;
@@ -56,6 +57,95 @@ static void encoder_note_free(size_t bytes) {
 }
 
 static void free_encoder_buffers(void);
+
+#define ENCODER_FA_HEAD_DIM 64
+#define ENCODER_FA_WARPS 4
+#define ENCODER_FA_THREADS (ENCODER_FA_WARPS * WARP_SIZE)
+#define ENCODER_FA_Q_TILE ENCODER_FA_WARPS
+#define ENCODER_FA_K_TILE 64
+
+__global__ void encoder_flash_attention_tile_kernel(
+    const __nv_bfloat16 *q,
+    const __nv_bfloat16 *k,
+    const __nv_bfloat16 *v,
+    __nv_bfloat16 *out,
+    int seq_len,
+    int hidden_dim,
+    int num_heads)
+{
+    __shared__ __nv_bfloat16 sh_k[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __nv_bfloat16 sh_v[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_DIM];
+
+    int lane = threadIdx.x & (WARP_SIZE - 1);
+    int warp = threadIdx.x / WARP_SIZE;
+    int head = blockIdx.y;
+    int q_start = blockIdx.x * ENCODER_FA_Q_TILE;
+    int q_idx = q_start + warp;
+    int dim0 = lane;
+    int dim1 = lane + WARP_SIZE;
+
+    if (head >= num_heads) {
+        return;
+    }
+
+    float q0 = 0.0f;
+    float q1 = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const float scale = 1.0f / sqrtf((float)ENCODER_FA_HEAD_DIM);
+
+    if (q_idx < seq_len) {
+        const __nv_bfloat16 *q_ptr = q + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        q0 = __bfloat162float(q_ptr[dim0]);
+        q1 = __bfloat162float(q_ptr[dim1]);
+    }
+
+    for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_K_TILE) {
+        int tile_len = seq_len - k_start;
+        if (tile_len > ENCODER_FA_K_TILE) tile_len = ENCODER_FA_K_TILE;
+
+        int elems = tile_len * ENCODER_FA_HEAD_DIM;
+        for (int idx = threadIdx.x; idx < elems; idx += ENCODER_FA_THREADS) {
+            int tk = idx / ENCODER_FA_HEAD_DIM;
+            int td = idx % ENCODER_FA_HEAD_DIM;
+            sh_k[tk][td] = k[(size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM + td];
+            sh_v[tk][td] = v[(size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM + td];
+        }
+        __syncthreads();
+
+        if (q_idx < seq_len) {
+            for (int tk = 0; tk < tile_len; tk++) {
+                float score = q0 * __bfloat162float(sh_k[tk][dim0]) +
+                              q1 * __bfloat162float(sh_k[tk][dim1]);
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    score += __shfl_down_sync(0xFFFFFFFFu, score, offset);
+                }
+                score = __shfl_sync(0xFFFFFFFFu, score, 0) * scale;
+
+                float m_new = fmaxf(m, score);
+                float alpha = expf(m - m_new);
+                float p = expf(score - m_new);
+                float l_new = l * alpha + p;
+                float beta = p / l_new;
+                float alpha_norm = (l > 0.0f) ? (l * alpha / l_new) : 0.0f;
+
+                acc0 = acc0 * alpha_norm + beta * __bfloat162float(sh_v[tk][dim0]);
+                acc1 = acc1 * alpha_norm + beta * __bfloat162float(sh_v[tk][dim1]);
+                m = m_new;
+                l = l_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_idx < seq_len) {
+        __nv_bfloat16 *out_ptr = out + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        out_ptr[dim0] = __float2bfloat16(acc0);
+        out_ptr[dim1] = __float2bfloat16(acc1);
+    }
+}
 
 static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     size_t qkv_bytes;
@@ -194,6 +284,15 @@ static void encoder_attention_slice(cublasHandle_t handle,
     }
 
     rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
+
+    if (head_dim == ENCODER_FA_HEAD_DIM && seq_len >= 128) {
+        dim3 block(ENCODER_FA_THREADS);
+        dim3 grid((seq_len + ENCODER_FA_Q_TILE - 1) / ENCODER_FA_Q_TILE, num_heads);
+        encoder_flash_attention_tile_kernel<<<grid, block>>>(
+            q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     cublasGemmStridedBatchedEx(
         handle, CUBLAS_OP_T, CUBLAS_OP_N,

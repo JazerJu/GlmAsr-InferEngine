@@ -161,6 +161,32 @@ Infer-engine/
 - `cuda/kernels.cuh`: Missing `mel_cleanup` declaration (exists in cuda_kernels.h + mel.cu)
 - NVFP4 CUTLASS path is experimental — controlled by `GLMASR_USE_CUTLASS_NVFP4` env var
 
+## LOW-ROI / REVERTED EXPERIMENTS
+
+- Small operator fusions that were tried and did **not** produce meaningful end-to-end gains:
+  - `Conv1d + GELU` fusion in the audio front-end
+    - roughly `192.0x -> 192.1x` (noise-level; effectively no gain)
+  - `RMSNorm + Residual Add` fusion on decoder hot paths
+    - roughly `295.4x -> 294.0x` (no gain; slight regression)
+  - Moving decoder `SiLU` into the linear epilogue
+    - roughly `288.3x -> 287.7x` (no useful gain)
+  - Letting decoder `down_proj` read fused packed buffers directly via strided input
+    - roughly `301.5x -> 300.4x` (regression)
+  - Letting batched prefill `down_proj` read fused packed buffers directly via strided input
+    - roughly `301.5x -> 299.8x` (regression)
+- Medium-granularity projection/dataflow rewrites that were tried and then reverted:
+  - `QKV` triple same-input projection fusion
+    - roughly `300.1x -> 296.4x` (clear regression)
+  - Async stream overlap for paged-KV cache writes
+    - roughly `295.4x -> 232.5x`, and output stability also worsened
+- First encoder "flash attention" prototype was also reverted:
+  - it used a naive online-softmax fused kernel
+  - it was functionally acceptable but much slower than the cuBLAS-based encoder attention path
+  - roughly `301.5x -> 107.1x` on the full benchmark
+- Practical guidance:
+  - prefer keeping these as historical notes rather than reopening them early
+  - remaining high-value work is in larger structural changes, especially full attention-kernel upgrades and BF16/FP4 path unification
+
 ## ENVIRONMENT VARIABLES
 
 | Variable | Default | Effect |
