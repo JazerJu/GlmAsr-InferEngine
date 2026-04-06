@@ -59,7 +59,8 @@ static void encoder_note_free(size_t bytes) {
 static void free_encoder_buffers(void);
 
 #define ENCODER_FA_HEAD_DIM 64
-#define ENCODER_FA_WARPS 4
+#define ENCODER_FA_HEAD_PAIRS (ENCODER_FA_HEAD_DIM / 2)
+#define ENCODER_FA_WARPS 8
 #define ENCODER_FA_THREADS (ENCODER_FA_WARPS * WARP_SIZE)
 #define ENCODER_FA_Q_TILE ENCODER_FA_WARPS
 #define ENCODER_FA_K_TILE 64
@@ -73,16 +74,14 @@ __global__ void encoder_flash_attention_tile_kernel(
     int hidden_dim,
     int num_heads)
 {
-    __shared__ __nv_bfloat16 sh_k[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_DIM];
-    __shared__ __nv_bfloat16 sh_v[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __nv_bfloat162 sh_k[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
+    __shared__ __nv_bfloat162 sh_v[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
 
     int lane = threadIdx.x & (WARP_SIZE - 1);
     int warp = threadIdx.x / WARP_SIZE;
     int head = blockIdx.y;
     int q_start = blockIdx.x * ENCODER_FA_Q_TILE;
     int q_idx = q_start + warp;
-    int dim0 = lane;
-    int dim1 = lane + WARP_SIZE;
 
     if (head >= num_heads) {
         return;
@@ -98,41 +97,49 @@ __global__ void encoder_flash_attention_tile_kernel(
 
     if (q_idx < seq_len) {
         const __nv_bfloat16 *q_ptr = q + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
-        q0 = __bfloat162float(q_ptr[dim0]);
-        q1 = __bfloat162float(q_ptr[dim1]);
+        __nv_bfloat162 qv = reinterpret_cast<const __nv_bfloat162*>(q_ptr)[lane];
+        float2 qf = __bfloat1622float2(qv);
+        q0 = qf.x;
+        q1 = qf.y;
     }
 
     for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_K_TILE) {
         int tile_len = seq_len - k_start;
         if (tile_len > ENCODER_FA_K_TILE) tile_len = ENCODER_FA_K_TILE;
 
-        int elems = tile_len * ENCODER_FA_HEAD_DIM;
+        int elems = tile_len * ENCODER_FA_HEAD_PAIRS;
         for (int idx = threadIdx.x; idx < elems; idx += ENCODER_FA_THREADS) {
-            int tk = idx / ENCODER_FA_HEAD_DIM;
-            int td = idx % ENCODER_FA_HEAD_DIM;
-            sh_k[tk][td] = k[(size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM + td];
-            sh_v[tk][td] = v[(size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM + td];
+            int tk = idx / ENCODER_FA_HEAD_PAIRS;
+            int td = idx % ENCODER_FA_HEAD_PAIRS;
+            const __nv_bfloat16 *k_ptr =
+                k + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+            const __nv_bfloat16 *v_ptr =
+                v + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+            sh_k[tk][td] = reinterpret_cast<const __nv_bfloat162*>(k_ptr)[td];
+            sh_v[tk][td] = reinterpret_cast<const __nv_bfloat162*>(v_ptr)[td];
         }
         __syncthreads();
 
         if (q_idx < seq_len) {
+#pragma unroll 4
             for (int tk = 0; tk < tile_len; tk++) {
-                float score = q0 * __bfloat162float(sh_k[tk][dim0]) +
-                              q1 * __bfloat162float(sh_k[tk][dim1]);
+                float2 kf = __bfloat1622float2(sh_k[tk][lane]);
+                float score = q0 * kf.x + q1 * kf.y;
                 for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
                     score += __shfl_down_sync(0xFFFFFFFFu, score, offset);
                 }
                 score = __shfl_sync(0xFFFFFFFFu, score, 0) * scale;
 
                 float m_new = fmaxf(m, score);
-                float alpha = expf(m - m_new);
-                float p = expf(score - m_new);
+                float alpha = __expf(m - m_new);
+                float p = __expf(score - m_new);
                 float l_new = l * alpha + p;
                 float beta = p / l_new;
                 float alpha_norm = (l > 0.0f) ? (l * alpha / l_new) : 0.0f;
 
-                acc0 = acc0 * alpha_norm + beta * __bfloat162float(sh_v[tk][dim0]);
-                acc1 = acc1 * alpha_norm + beta * __bfloat162float(sh_v[tk][dim1]);
+                float2 vf = __bfloat1622float2(sh_v[tk][lane]);
+                acc0 = acc0 * alpha_norm + beta * vf.x;
+                acc1 = acc1 * alpha_norm + beta * vf.y;
                 m = m_new;
                 l = l_new;
             }
@@ -142,8 +149,7 @@ __global__ void encoder_flash_attention_tile_kernel(
 
     if (q_idx < seq_len) {
         __nv_bfloat16 *out_ptr = out + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
-        out_ptr[dim0] = __float2bfloat16(acc0);
-        out_ptr[dim1] = __float2bfloat16(acc1);
+        reinterpret_cast<__nv_bfloat162*>(out_ptr)[lane] = __floats2bfloat162_rn(acc0, acc1);
     }
 }
 
