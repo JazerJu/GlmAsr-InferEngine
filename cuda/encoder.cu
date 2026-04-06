@@ -93,14 +93,14 @@ __global__ void encoder_flash_attention_tile_kernel(
     float acc1 = 0.0f;
     float m = -INFINITY;
     float l = 0.0f;
-    const float scale = 1.0f / sqrtf((float)ENCODER_FA_HEAD_DIM);
+    const float q_scale = 0.125f;
 
     if (q_idx < seq_len) {
         const __nv_bfloat16 *q_ptr = q + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
         __nv_bfloat162 qv = reinterpret_cast<const __nv_bfloat162*>(q_ptr)[lane];
         float2 qf = __bfloat1622float2(qv);
-        q0 = qf.x;
-        q1 = qf.y;
+        q0 = qf.x * q_scale;
+        q1 = qf.y * q_scale;
     }
 
     for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_K_TILE) {
@@ -124,22 +124,23 @@ __global__ void encoder_flash_attention_tile_kernel(
 #pragma unroll 4
             for (int tk = 0; tk < tile_len; tk++) {
                 float2 kf = __bfloat1622float2(sh_k[tk][lane]);
-                float score = q0 * kf.x + q1 * kf.y;
+                float score = fmaf(q0, kf.x, q1 * kf.y);
                 for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
                     score += __shfl_down_sync(0xFFFFFFFFu, score, offset);
                 }
-                score = __shfl_sync(0xFFFFFFFFu, score, 0) * scale;
+                score = __shfl_sync(0xFFFFFFFFu, score, 0);
 
                 float m_new = fmaxf(m, score);
                 float alpha = __expf(m - m_new);
                 float p = __expf(score - m_new);
                 float l_new = l * alpha + p;
-                float beta = p / l_new;
-                float alpha_norm = (l > 0.0f) ? (l * alpha / l_new) : 0.0f;
+                float inv_l_new = __frcp_rn(l_new);
+                float beta = p * inv_l_new;
+                float alpha_norm = (l > 0.0f) ? (l * alpha * inv_l_new) : 0.0f;
 
                 float2 vf = __bfloat1622float2(sh_v[tk][lane]);
-                acc0 = acc0 * alpha_norm + beta * vf.x;
-                acc1 = acc1 * alpha_norm + beta * vf.y;
+                acc0 = fmaf(beta, vf.x, acc0 * alpha_norm);
+                acc1 = fmaf(beta, vf.y, acc1 * alpha_norm);
                 m = m_new;
                 l = l_new;
             }
