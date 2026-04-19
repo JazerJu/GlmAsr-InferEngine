@@ -205,6 +205,33 @@ make run                              # Run with default test paths
 compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
 ```
 
+Canonical batch benchmark commands (run from repo root `Infer-engine/`):
+
+```bash
+# Full 2611-sample benchmark (current standard run)
+python3 eval_batch_test.py \
+  --engine ./glm_asr_infer \
+  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --start 9 --num 2611
+
+# Same benchmark with engine profile logs enabled (recommended)
+GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_PROFILE=1 \
+python3 eval_batch_test.py \
+  --engine ./glm_asr_infer \
+  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --start 9 --num 2611 \
+  2> /tmp/glmasr_profile.log
+
+# Quick smoke test
+python3 eval_batch_test.py \
+  --engine ./glm_asr_infer \
+  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --start 9 --num 4
+```
+
 ## VERIFICATION
 
 - Build system / headers: run `make`.
