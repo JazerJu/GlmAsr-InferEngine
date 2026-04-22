@@ -193,6 +193,14 @@ Infer-engine/
 |----------|---------|--------|
 | `GLMASR_USE_CUTLASS_NVFP4` | disabled | Enable native NVFP4 CUTLASS GEMM (vs bf16 dequant fallback) |
 | `GLMASR_NVFP4_COMPARE_ONCE` | disabled | Compare CUTLASS vs fallback output once, log diffs |
+| `GLMASR_ENCODER_FA_ENABLE` | `1` | Master switch for encoder FA path |
+| `GLMASR_ENCODER_FA_FORCE_FALLBACK` | `0` | Force encoder attention to use cuBLAS fallback |
+| `GLMASR_ENCODER_FA_MIN_SEQ` | `1500` | Legacy FA min-seq gate; used as medium gate default |
+| `GLMASR_ENCODER_FA_MEDIUM_MIN_SEQ` | inherits `GLMASR_ENCODER_FA_MIN_SEQ` | Seq threshold for FA-medium (simple kernel) |
+| `GLMASR_ENCODER_FA_LONG_MIN_SEQ` | `1500` | Seq threshold for FA-long (pipelined kernel), clamped >= medium |
+| `GLMASR_ENCODER_FA_PIPELINED` | `0` | Enable FA-long (pipelined dynamic-smem kernel) |
+| `GLMASR_ENCODER_FA_MMA_SCORE` | `0` | Experimental FA-long variant: Tensor Core MMA score + cp.async K/V staging |
+| `GLMASR_ENCODER_FA_COMPARE_ONCE` | `0` | One-shot FA vs cuBLAS numerical diff check |
 
 ## COMMANDS
 
@@ -230,6 +238,10 @@ python3 eval_batch_test.py \
   --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
   --mel /data/fwsr/glm-asr/output/mel_filters.bin \
   --start 9 --num 4
+
+# Encoder attention microbench (kernel-only curve; no decoder)
+make bench
+./encoder_attn_bench --seqs 512,768,1024,1280,1499 --warmup 20 --iters 100
 ```
 
 ## VERIFICATION
