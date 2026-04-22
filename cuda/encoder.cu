@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <math.h>
 #include "kernels.cuh"
 #include "../include/types.h"
 
@@ -30,6 +32,7 @@ static bool buffers_allocated = false;
 static int encoder_row_capacity = 0;
 static int encoder_attn_seq_capacity = 0;
 static ScratchProfileStats encoder_scratch_stats = {};
+static EncoderAttentionProfileStats encoder_attention_stats = {};
 static size_t encoder_qkv_bytes = 0;
 static size_t encoder_attn_matrix_bytes = 0;
 static size_t encoder_attn_out_bytes = 0;
@@ -56,16 +59,313 @@ static void encoder_note_free(size_t bytes) {
     }
 }
 
+static void encoder_attention_note_fa(int seq_len, int num_heads, int used_pipeline) {
+    if (seq_len <= 0 || num_heads <= 0) {
+        return;
+    }
+
+    encoder_attention_stats.fa_calls++;
+    if (used_pipeline) {
+        encoder_attention_stats.fa_pipeline_calls++;
+    } else {
+        encoder_attention_stats.fa_simple_calls++;
+    }
+    encoder_attention_stats.fa_rows += (uint64_t)seq_len;
+    encoder_attention_stats.fa_score_elems +=
+        (uint64_t)seq_len * (uint64_t)seq_len * (uint64_t)num_heads;
+}
+
+static void encoder_attention_note_cublas(int seq_len, int num_heads) {
+    if (seq_len <= 0 || num_heads <= 0) {
+        return;
+    }
+
+    encoder_attention_stats.cublas_calls++;
+    encoder_attention_stats.cublas_rows += (uint64_t)seq_len;
+    encoder_attention_stats.cublas_score_elems +=
+        (uint64_t)seq_len * (uint64_t)seq_len * (uint64_t)num_heads;
+}
+
+static void encoder_attention_note_compare(void) {
+    encoder_attention_stats.compare_calls++;
+}
+
 static void free_encoder_buffers(void);
 
 #define ENCODER_FA_HEAD_DIM 64
 #define ENCODER_FA_HEAD_PAIRS (ENCODER_FA_HEAD_DIM / 2)
 #define ENCODER_FA_WARPS 8
 #define ENCODER_FA_THREADS (ENCODER_FA_WARPS * WARP_SIZE)
-#define ENCODER_FA_Q_TILE ENCODER_FA_WARPS
-#define ENCODER_FA_K_TILE 64
+#define ENCODER_FA_SUBGROUP_SIZE (WARP_SIZE / 2)
+#define ENCODER_FA_ROWS_PER_WARP 2
+#define ENCODER_FA_Q_TILE (ENCODER_FA_WARPS * ENCODER_FA_ROWS_PER_WARP)
+#define ENCODER_FA_PIPE_WARPS 20
+#define ENCODER_FA_PIPE_THREADS (ENCODER_FA_PIPE_WARPS * WARP_SIZE)
+#define ENCODER_FA_PIPE_ROWS_PER_WARP 2
+#define ENCODER_FA_PIPE_Q_TILE (ENCODER_FA_PIPE_WARPS * ENCODER_FA_PIPE_ROWS_PER_WARP)
+#define ENCODER_FA_HEAD_QUADS (ENCODER_FA_HEAD_PAIRS / 2)
+#define ENCODER_FA_HEAD_OCTETS (ENCODER_FA_HEAD_PAIRS / 4)
+#define ENCODER_FA_PIPE_PAD 4
+#define ENCODER_FA_SIMPLE_K_TILE 64
+#define ENCODER_FA_PIPE_K_TILE 64
+#define ENCODER_FA_DEFAULT_MIN_SEQ 1500
+#define ENCODER_FA_DEFAULT_LONG_MIN_SEQ ENCODER_FA_DEFAULT_MIN_SEQ
+#define ENCODER_FA_DEFAULT_SMEM_LIMIT (99 * 1024)
+__device__ __constant__ float k_encoder_rope_inv_freq_even[8] = {
+    1.000000000000f, 0.316227766017f, 0.100000000000f, 0.031622776602f,
+    0.010000000000f, 0.003162277660f, 0.001000000000f, 0.000316227766f
+};
+__device__ __constant__ float k_encoder_rope_inv_freq_odd[8] = {
+    0.562341325190f, 0.177827941004f, 0.056234132519f, 0.017782794100f,
+    0.005623413252f, 0.001778279410f, 0.000562341325f, 0.000177827941f
+};
 
-__global__ void encoder_flash_attention_tile_kernel(
+static int encoder_env_int_bounded(const char *name, int default_value, int min_value, int max_value) {
+    const char *env = getenv(name);
+    char *endptr;
+    long parsed;
+
+    if (env == NULL || env[0] == '\0') {
+        return default_value;
+    }
+
+    parsed = strtol(env, &endptr, 10);
+    if (endptr == env || *endptr != '\0' || parsed < (long)min_value || parsed > (long)max_value) {
+        return default_value;
+    }
+
+    return (int)parsed;
+}
+
+static int encoder_fa_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_ENABLE", 1, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_force_fallback(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_FORCE_FALLBACK", 0, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_pipelined_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_PIPELINED", 0, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_compare_once_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_COMPARE_ONCE", 0, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_compare_once_pending(void) {
+    static int pending = -1;
+    if (pending < 0) {
+        pending = encoder_fa_compare_once_enabled();
+    }
+    if (pending > 0) {
+        pending = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int encoder_fa_legacy_min_seq_len(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_MIN_SEQ",
+                                         ENCODER_FA_DEFAULT_MIN_SEQ,
+                                         1,
+                                         MAX_SEQ_LEN);
+    }
+    return cached;
+}
+
+static int encoder_fa_medium_min_seq_len(void) {
+    static int cached = -1;
+    const char *env;
+    char *endptr;
+    long parsed;
+
+    if (cached >= 0) {
+        return cached;
+    }
+
+    env = getenv("GLMASR_ENCODER_FA_MEDIUM_MIN_SEQ");
+    if (env == NULL || env[0] == '\0') {
+        cached = encoder_fa_legacy_min_seq_len();
+        return cached;
+    }
+
+    parsed = strtol(env, &endptr, 10);
+    if (endptr == env || *endptr != '\0') {
+        cached = encoder_fa_legacy_min_seq_len();
+        return cached;
+    }
+    if (parsed < 1) {
+        parsed = 1;
+    }
+    if (parsed > MAX_SEQ_LEN) {
+        parsed = MAX_SEQ_LEN;
+    }
+    cached = (int)parsed;
+    return cached;
+}
+
+static int encoder_fa_long_min_seq_len(void) {
+    static int cached = -1;
+    int medium_min;
+    const char *env;
+    char *endptr;
+    long parsed;
+
+    if (cached >= 0) {
+        return cached;
+    }
+
+    medium_min = encoder_fa_medium_min_seq_len();
+    env = getenv("GLMASR_ENCODER_FA_LONG_MIN_SEQ");
+    if (env == NULL || env[0] == '\0') {
+        cached = ENCODER_FA_DEFAULT_LONG_MIN_SEQ;
+    } else {
+        parsed = strtol(env, &endptr, 10);
+        if (endptr == env || *endptr != '\0') {
+            cached = ENCODER_FA_DEFAULT_LONG_MIN_SEQ;
+        } else {
+            if (parsed < 1) {
+                parsed = 1;
+            }
+            if (parsed > MAX_SEQ_LEN) {
+                parsed = MAX_SEQ_LEN;
+            }
+            cached = (int)parsed;
+        }
+    }
+
+    if (cached < medium_min) {
+        cached = medium_min;
+    }
+    return cached;
+}
+
+static int encoder_fa_smem_limit_bytes(void) {
+    static int cached = -1;
+    int device = 0;
+    int smem_limit = 0;
+    cudaError_t st;
+
+    if (cached >= 0) {
+        return cached;
+    }
+
+    st = cudaGetDevice(&device);
+    if (st == cudaSuccess) {
+        st = cudaDeviceGetAttribute(&smem_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+    }
+    if (st != cudaSuccess || smem_limit <= 0) {
+        smem_limit = ENCODER_FA_DEFAULT_SMEM_LIMIT;
+    }
+
+    cached = smem_limit;
+    return cached;
+}
+
+static size_t encoder_fa_simple_required_smem_bytes(void) {
+    return (size_t)ENCODER_FA_SIMPLE_K_TILE * (size_t)(ENCODER_FA_HEAD_PAIRS + 1) *
+           sizeof(__nv_bfloat162) * 2;
+}
+
+static size_t encoder_fa_pipeline_required_smem_bytes(void) {
+    size_t pipe_tile_elems = (size_t)ENCODER_FA_PIPE_K_TILE *
+                             (size_t)(ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD);
+    return pipe_tile_elems * sizeof(__nv_bfloat162) * 4;
+}
+
+static int encoder_fa_common_eligible(int hidden_dim, int num_heads, int head_dim) {
+    if (!encoder_fa_enabled() || encoder_fa_force_fallback()) {
+        return 0;
+    }
+    if (head_dim != ENCODER_FA_HEAD_DIM || num_heads <= 0 || hidden_dim <= 0) {
+        return 0;
+    }
+    if (hidden_dim < num_heads * head_dim) {
+        return 0;
+    }
+    return 1;
+}
+
+static int encoder_fa_simple_can_implement(int seq_len,
+                                           int hidden_dim,
+                                           int num_heads,
+                                           int head_dim) {
+    if (!encoder_fa_common_eligible(hidden_dim, num_heads, head_dim)) {
+        return 0;
+    }
+    if (seq_len < encoder_fa_medium_min_seq_len()) {
+        return 0;
+    }
+    if ((size_t)encoder_fa_smem_limit_bytes() < encoder_fa_simple_required_smem_bytes()) {
+        return 0;
+    }
+    return 1;
+}
+
+static int encoder_fa_pipeline_can_implement(int seq_len,
+                                             int hidden_dim,
+                                             int num_heads,
+                                             int head_dim) {
+    if (!encoder_fa_pipelined_enabled()) {
+        return 0;
+    }
+    if (!encoder_fa_common_eligible(hidden_dim, num_heads, head_dim)) {
+        return 0;
+    }
+    if (seq_len < encoder_fa_long_min_seq_len()) {
+        return 0;
+    }
+    if ((size_t)encoder_fa_smem_limit_bytes() < encoder_fa_pipeline_required_smem_bytes()) {
+        return 0;
+    }
+    return 1;
+}
+
+__device__ __forceinline__ void encoder_rope_partial_pair(float2 in_low,
+                                                           float2 in_high,
+                                                           int seq_pos,
+                                                           int pair_idx,
+                                                           float2 *out_low,
+                                                           float2 *out_high) {
+    float sin0;
+    float cos0;
+    float sin1;
+    float cos1;
+    float theta0 = (float)seq_pos * k_encoder_rope_inv_freq_even[pair_idx];
+    float theta1 = (float)seq_pos * k_encoder_rope_inv_freq_odd[pair_idx];
+    __sincosf(theta0, &sin0, &cos0);
+    __sincosf(theta1, &sin1, &cos1);
+
+    out_low->x = in_low.x * cos0 - in_high.x * sin0;
+    out_low->y = in_low.y * cos1 - in_high.y * sin1;
+    out_high->x = in_high.x * cos0 + in_low.x * sin0;
+    out_high->y = in_high.y * cos1 + in_low.y * sin1;
+}
+
+__device__ __forceinline__ float encoder_fa_fast_exp(float x) {
+    return __expf(x);
+}
+
+__global__ void encoder_flash_attention_tile_kernel_simple(
     const __nv_bfloat16 *q,
     const __nv_bfloat16 *k,
     const __nv_bfloat16 *v,
@@ -74,14 +374,17 @@ __global__ void encoder_flash_attention_tile_kernel(
     int hidden_dim,
     int num_heads)
 {
-    __shared__ __nv_bfloat162 sh_k[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
-    __shared__ __nv_bfloat162 sh_v[ENCODER_FA_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
+    __shared__ __nv_bfloat162 sh_k[ENCODER_FA_SIMPLE_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
+    __shared__ __nv_bfloat162 sh_v[ENCODER_FA_SIMPLE_K_TILE][ENCODER_FA_HEAD_PAIRS + 1];
 
     int lane = threadIdx.x & (WARP_SIZE - 1);
     int warp = threadIdx.x / WARP_SIZE;
+    int lane16 = lane & (ENCODER_FA_SUBGROUP_SIZE - 1);
+    int row_in_warp = lane / ENCODER_FA_SUBGROUP_SIZE;
+    unsigned subgroup_mask = (row_in_warp == 0) ? 0x0000ffffu : 0xffff0000u;
     int head = blockIdx.y;
     int q_start = blockIdx.x * ENCODER_FA_Q_TILE;
-    int q_idx = q_start + warp;
+    int q_idx = q_start + warp * ENCODER_FA_ROWS_PER_WARP + row_in_warp;
 
     if (head >= num_heads) {
         return;
@@ -89,23 +392,45 @@ __global__ void encoder_flash_attention_tile_kernel(
 
     float q0 = 0.0f;
     float q1 = 0.0f;
+    float q2 = 0.0f;
+    float q3 = 0.0f;
     float acc0 = 0.0f;
     float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
     float m = -INFINITY;
     float l = 0.0f;
     const float q_scale = 0.125f;
 
     if (q_idx < seq_len) {
         const __nv_bfloat16 *q_ptr = q + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
-        __nv_bfloat162 qv = reinterpret_cast<const __nv_bfloat162*>(q_ptr)[lane];
-        float2 qf = __bfloat1622float2(qv);
-        q0 = qf.x * q_scale;
-        q1 = qf.y * q_scale;
+        const __nv_bfloat162 *q_pairs = reinterpret_cast<const __nv_bfloat162*>(q_ptr);
+        int pair_idx = lane16 & 7;
+        __nv_bfloat162 qv_low = q_pairs[pair_idx];
+        __nv_bfloat162 qv_high = q_pairs[pair_idx + 8];
+        __nv_bfloat162 qv1 = q_pairs[lane16 + ENCODER_FA_SUBGROUP_SIZE];
+        float2 qf_low = __bfloat1622float2(qv_low);
+        float2 qf_high = __bfloat1622float2(qv_high);
+        float2 qf1 = __bfloat1622float2(qv1);
+        float2 q_rot_low;
+        float2 q_rot_high;
+
+        encoder_rope_partial_pair(qf_low, qf_high, q_idx, pair_idx, &q_rot_low, &q_rot_high);
+
+        if (lane16 < 8) {
+            q0 = q_rot_low.x * q_scale;
+            q1 = q_rot_low.y * q_scale;
+        } else {
+            q0 = q_rot_high.x * q_scale;
+            q1 = q_rot_high.y * q_scale;
+        }
+        q2 = qf1.x * q_scale;
+        q3 = qf1.y * q_scale;
     }
 
-    for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_K_TILE) {
+    for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_SIMPLE_K_TILE) {
         int tile_len = seq_len - k_start;
-        if (tile_len > ENCODER_FA_K_TILE) tile_len = ENCODER_FA_K_TILE;
+        if (tile_len > ENCODER_FA_SIMPLE_K_TILE) tile_len = ENCODER_FA_SIMPLE_K_TILE;
 
         int elems = tile_len * ENCODER_FA_HEAD_PAIRS;
         for (int idx = threadIdx.x; idx < elems; idx += ENCODER_FA_THREADS) {
@@ -115,34 +440,71 @@ __global__ void encoder_flash_attention_tile_kernel(
                 k + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
             const __nv_bfloat16 *v_ptr =
                 v + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
-            sh_k[tk][td] = reinterpret_cast<const __nv_bfloat162*>(k_ptr)[td];
-            sh_v[tk][td] = reinterpret_cast<const __nv_bfloat162*>(v_ptr)[td];
+            const __nv_bfloat162 *k_pairs = reinterpret_cast<const __nv_bfloat162*>(k_ptr);
+            const __nv_bfloat162 *v_pairs = reinterpret_cast<const __nv_bfloat162*>(v_ptr);
+
+            if (td < 8) {
+                float2 kf_low = __bfloat1622float2(k_pairs[td]);
+                float2 kf_high = __bfloat1622float2(k_pairs[td + 8]);
+                float2 k_rot_low;
+                float2 k_rot_high;
+                encoder_rope_partial_pair(kf_low, kf_high, k_start + tk, td, &k_rot_low, &k_rot_high);
+                sh_k[tk][td] = __floats2bfloat162_rn(k_rot_low.x, k_rot_low.y);
+                sh_k[tk][td + 8] = __floats2bfloat162_rn(k_rot_high.x, k_rot_high.y);
+            } else if (td >= 16) {
+                sh_k[tk][td] = k_pairs[td];
+            }
+
+            sh_v[tk][td] = v_pairs[td];
         }
         __syncthreads();
 
         if (q_idx < seq_len) {
+            const __nv_bfloat162 *k_col0 = &sh_k[0][lane16];
+            const __nv_bfloat162 *k_col1 = &sh_k[0][lane16 + ENCODER_FA_SUBGROUP_SIZE];
+            const __nv_bfloat162 *v_col0 = &sh_v[0][lane16];
+            const __nv_bfloat162 *v_col1 = &sh_v[0][lane16 + ENCODER_FA_SUBGROUP_SIZE];
 #pragma unroll 4
             for (int tk = 0; tk < tile_len; tk++) {
-                float2 kf = __bfloat1622float2(sh_k[tk][lane]);
-                float score = fmaf(q0, kf.x, q1 * kf.y);
-                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                    score += __shfl_down_sync(0xFFFFFFFFu, score, offset);
+                float2 kf0 = __bfloat1622float2(*k_col0);
+                float2 kf1 = __bfloat1622float2(*k_col1);
+                float score = fmaf(q0, kf0.x, q1 * kf0.y);
+                score = fmaf(q2, kf1.x, score);
+                score = fmaf(q3, kf1.y, score);
+                for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
+                    score += __shfl_down_sync(subgroup_mask, score, offset, ENCODER_FA_SUBGROUP_SIZE);
                 }
-                score = __shfl_sync(0xFFFFFFFFu, score, 0);
+                score = __shfl_sync(subgroup_mask, score, 0, ENCODER_FA_SUBGROUP_SIZE);
 
-                float m_new = fmaxf(m, score);
-                float alpha = __expf(m - m_new);
-                float p = __expf(score - m_new);
-                float l_new = l * alpha + p;
-                float inv_l_new = __frcp_rn(l_new);
-                float beta = p * inv_l_new;
-                float alpha_norm = (l > 0.0f) ? (l * alpha * inv_l_new) : 0.0f;
+                float beta;
+                float alpha_norm;
+                if (score > m) {
+                    float alpha = encoder_fa_fast_exp(m - score);
+                    float l_new = l * alpha + 1.0f;
+                    float inv_l_new = __frcp_rn(l_new);
+                    beta = inv_l_new;
+                    alpha_norm = l * alpha * inv_l_new;
+                    m = score;
+                    l = l_new;
+                } else {
+                    float p = encoder_fa_fast_exp(score - m);
+                    float l_new = l + p;
+                    float inv_l_new = __frcp_rn(l_new);
+                    beta = p * inv_l_new;
+                    alpha_norm = l * inv_l_new;
+                    l = l_new;
+                }
 
-                float2 vf = __bfloat1622float2(sh_v[tk][lane]);
-                acc0 = fmaf(beta, vf.x, acc0 * alpha_norm);
-                acc1 = fmaf(beta, vf.y, acc1 * alpha_norm);
-                m = m_new;
-                l = l_new;
+                float2 vf0 = __bfloat1622float2(*v_col0);
+                float2 vf1 = __bfloat1622float2(*v_col1);
+                acc0 = fmaf(beta, vf0.x, acc0 * alpha_norm);
+                acc1 = fmaf(beta, vf0.y, acc1 * alpha_norm);
+                acc2 = fmaf(beta, vf1.x, acc2 * alpha_norm);
+                acc3 = fmaf(beta, vf1.y, acc3 * alpha_norm);
+                k_col0 += ENCODER_FA_HEAD_PAIRS + 1;
+                k_col1 += ENCODER_FA_HEAD_PAIRS + 1;
+                v_col0 += ENCODER_FA_HEAD_PAIRS + 1;
+                v_col1 += ENCODER_FA_HEAD_PAIRS + 1;
             }
         }
         __syncthreads();
@@ -150,7 +512,207 @@ __global__ void encoder_flash_attention_tile_kernel(
 
     if (q_idx < seq_len) {
         __nv_bfloat16 *out_ptr = out + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
-        reinterpret_cast<__nv_bfloat162*>(out_ptr)[lane] = __floats2bfloat162_rn(acc0, acc1);
+        __nv_bfloat162 *out_pairs = reinterpret_cast<__nv_bfloat162*>(out_ptr);
+        out_pairs[lane16] = __floats2bfloat162_rn(acc0, acc1);
+        out_pairs[lane16 + ENCODER_FA_SUBGROUP_SIZE] = __floats2bfloat162_rn(acc2, acc3);
+    }
+}
+
+__global__ void encoder_flash_attention_tile_kernel_pipelined(
+    const __nv_bfloat16 *q,
+    const __nv_bfloat16 *k,
+    const __nv_bfloat16 *v,
+    __nv_bfloat16 *out,
+    int seq_len,
+    int hidden_dim,
+    int num_heads)
+{
+    extern __shared__ __align__(16) unsigned char shmem_raw[];
+    __nv_bfloat162 *shmem = reinterpret_cast<__nv_bfloat162*>(shmem_raw);
+    const size_t stage_stride = (size_t)(ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD);
+    const size_t stage_slice_elems = (size_t)ENCODER_FA_PIPE_K_TILE * stage_stride;
+    __nv_bfloat162 *sh_k = shmem;
+    __nv_bfloat162 *sh_v = shmem + (size_t)2 * stage_slice_elems;
+
+    int lane = threadIdx.x & (WARP_SIZE - 1);
+    int warp = threadIdx.x / WARP_SIZE;
+    int lane16 = lane & (ENCODER_FA_SUBGROUP_SIZE - 1);
+    int row_in_warp = lane / ENCODER_FA_SUBGROUP_SIZE;
+    unsigned subgroup_mask = (row_in_warp == 0) ? 0x0000ffffu : 0xffff0000u;
+    int head = blockIdx.y;
+    int q_start = blockIdx.x * ENCODER_FA_PIPE_Q_TILE;
+    int q_idx = q_start + warp * ENCODER_FA_PIPE_ROWS_PER_WARP + row_in_warp;
+
+    if (head >= num_heads) {
+        return;
+    }
+
+    float q0 = 0.0f;
+    float q1 = 0.0f;
+    float q2 = 0.0f;
+    float q3 = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    float m = -INFINITY;
+    float l = 0.0f;
+    const float q_scale = 0.125f;
+
+    if (q_idx < seq_len) {
+        const __nv_bfloat16 *q_ptr = q + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        const __nv_bfloat162 *q_pairs = reinterpret_cast<const __nv_bfloat162*>(q_ptr);
+        __nv_bfloat162 qv0 = q_pairs[lane16];
+        __nv_bfloat162 qv1 = q_pairs[lane16 + ENCODER_FA_SUBGROUP_SIZE];
+        float2 qf0 = __bfloat1622float2(qv0);
+        float2 qf1 = __bfloat1622float2(qv1);
+        q0 = qf0.x * q_scale;
+        q1 = qf0.y * q_scale;
+        q2 = qf1.x * q_scale;
+        q3 = qf1.y * q_scale;
+    }
+
+    int stage = 0;
+    int k_start = 0;
+    int tile_len = seq_len < ENCODER_FA_PIPE_K_TILE ? seq_len : ENCODER_FA_PIPE_K_TILE;
+    int elems = tile_len * ENCODER_FA_HEAD_OCTETS;
+    for (int idx = threadIdx.x; idx < elems; idx += ENCODER_FA_PIPE_THREADS) {
+        int tk = idx / ENCODER_FA_HEAD_OCTETS;
+        int td = idx % ENCODER_FA_HEAD_OCTETS;
+        int pair_col = td * 4;
+        const __nv_bfloat16 *k_ptr =
+            k + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        const __nv_bfloat16 *v_ptr =
+            v + (size_t)(k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        const uint4 *k_ptr_u4 = reinterpret_cast<const uint4*>(k_ptr);
+        const uint4 *v_ptr_u4 = reinterpret_cast<const uint4*>(v_ptr);
+        __nv_bfloat162 *sh_k_dst = sh_k + ((size_t)stage * (size_t)ENCODER_FA_PIPE_K_TILE + (size_t)tk) *
+                                        stage_stride + (size_t)pair_col;
+        __nv_bfloat162 *sh_v_dst = sh_v + ((size_t)stage * (size_t)ENCODER_FA_PIPE_K_TILE + (size_t)tk) *
+                                        stage_stride + (size_t)pair_col;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_k_dst)), "l"(k_ptr_u4 + td));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_v_dst)), "l"(v_ptr_u4 + td));
+#else
+        reinterpret_cast<uint4*>(sh_k_dst)[0] = k_ptr_u4[td];
+        reinterpret_cast<uint4*>(sh_v_dst)[0] = v_ptr_u4[td];
+#endif
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" : :);
+    asm volatile("cp.async.wait_group 0;\n" : :);
+#endif
+    __syncthreads();
+
+    while (1) {
+        int next_k_start = k_start + ENCODER_FA_PIPE_K_TILE;
+        int next_stage = stage ^ 1;
+        int next_tile_len = 0;
+
+        if (next_k_start < seq_len) {
+            next_tile_len = seq_len - next_k_start;
+            if (next_tile_len > ENCODER_FA_PIPE_K_TILE) next_tile_len = ENCODER_FA_PIPE_K_TILE;
+            int next_elems = next_tile_len * ENCODER_FA_HEAD_OCTETS;
+            for (int idx = threadIdx.x; idx < next_elems; idx += ENCODER_FA_PIPE_THREADS) {
+                int tk = idx / ENCODER_FA_HEAD_OCTETS;
+                int td = idx % ENCODER_FA_HEAD_OCTETS;
+                int pair_col = td * 4;
+                const __nv_bfloat16 *k_ptr =
+                    k + (size_t)(next_k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+                const __nv_bfloat16 *v_ptr =
+                    v + (size_t)(next_k_start + tk) * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+                const uint4 *k_ptr_u4 = reinterpret_cast<const uint4*>(k_ptr);
+                const uint4 *v_ptr_u4 = reinterpret_cast<const uint4*>(v_ptr);
+                __nv_bfloat162 *sh_k_dst = sh_k + ((size_t)next_stage * (size_t)ENCODER_FA_PIPE_K_TILE + (size_t)tk) *
+                                                stage_stride + (size_t)pair_col;
+                __nv_bfloat162 *sh_v_dst = sh_v + ((size_t)next_stage * (size_t)ENCODER_FA_PIPE_K_TILE + (size_t)tk) *
+                                                stage_stride + (size_t)pair_col;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_k_dst)), "l"(k_ptr_u4 + td));
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_v_dst)), "l"(v_ptr_u4 + td));
+#else
+                reinterpret_cast<uint4*>(sh_k_dst)[0] = k_ptr_u4[td];
+                reinterpret_cast<uint4*>(sh_v_dst)[0] = v_ptr_u4[td];
+#endif
+            }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            asm volatile("cp.async.commit_group;\n" : :);
+#endif
+        }
+
+        if (q_idx < seq_len) {
+            const __nv_bfloat162 *k_tile_base =
+                sh_k + ((size_t)stage * (size_t)ENCODER_FA_PIPE_K_TILE) * stage_stride;
+            const __nv_bfloat162 *v_tile_base =
+                sh_v + ((size_t)stage * (size_t)ENCODER_FA_PIPE_K_TILE) * stage_stride;
+            const __nv_bfloat162 *k_col0 = k_tile_base + (size_t)lane16;
+            const __nv_bfloat162 *k_col1 =
+                k_tile_base + (size_t)(lane16 + ENCODER_FA_SUBGROUP_SIZE);
+            const __nv_bfloat162 *v_col0 = v_tile_base + (size_t)lane16;
+            const __nv_bfloat162 *v_col1 =
+                v_tile_base + (size_t)(lane16 + ENCODER_FA_SUBGROUP_SIZE);
+#pragma unroll 4
+            for (int tk = 0; tk < tile_len; tk++) {
+                float2 kf0 = __bfloat1622float2(*k_col0);
+                float2 kf1 = __bfloat1622float2(*k_col1);
+                float score = fmaf(q0, kf0.x, q1 * kf0.y);
+                score = fmaf(q2, kf1.x, score);
+                score = fmaf(q3, kf1.y, score);
+                for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
+                    score += __shfl_down_sync(subgroup_mask, score, offset, ENCODER_FA_SUBGROUP_SIZE);
+                }
+                score = __shfl_sync(subgroup_mask, score, 0, ENCODER_FA_SUBGROUP_SIZE);
+
+                float beta;
+                float alpha_norm;
+                if (score > m) {
+                    float alpha = encoder_fa_fast_exp(m - score);
+                    float l_new = l * alpha + 1.0f;
+                    float inv_l_new = __frcp_rn(l_new);
+                    beta = inv_l_new;
+                    alpha_norm = l * alpha * inv_l_new;
+                    m = score;
+                    l = l_new;
+                } else {
+                    float p = encoder_fa_fast_exp(score - m);
+                    float l_new = l + p;
+                    float inv_l_new = __frcp_rn(l_new);
+                    beta = p * inv_l_new;
+                    alpha_norm = l * inv_l_new;
+                    l = l_new;
+                }
+
+                float2 vf0 = __bfloat1622float2(*v_col0);
+                float2 vf1 = __bfloat1622float2(*v_col1);
+                acc0 = fmaf(beta, vf0.x, acc0 * alpha_norm);
+                acc1 = fmaf(beta, vf0.y, acc1 * alpha_norm);
+                acc2 = fmaf(beta, vf1.x, acc2 * alpha_norm);
+                acc3 = fmaf(beta, vf1.y, acc3 * alpha_norm);
+                k_col0 += stage_stride;
+                k_col1 += stage_stride;
+                v_col0 += stage_stride;
+                v_col1 += stage_stride;
+            }
+        }
+
+        if (next_k_start >= seq_len) {
+            break;
+        }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.wait_group 0;\n" : :);
+#endif
+        __syncthreads();
+        stage = next_stage;
+        k_start = next_k_start;
+        tile_len = next_tile_len;
+    }
+
+    if (q_idx < seq_len) {
+        __nv_bfloat16 *out_ptr = out + (size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM;
+        __nv_bfloat162 *out_pairs = reinterpret_cast<__nv_bfloat162*>(out_ptr);
+        out_pairs[lane16] = __floats2bfloat162_rn(acc0, acc1);
+        out_pairs[lane16 + ENCODER_FA_SUBGROUP_SIZE] = __floats2bfloat162_rn(acc2, acc3);
     }
 }
 
@@ -223,7 +785,6 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     encoder_note_alloc(softmax_bytes);
     CUDA_CHECK(cudaMalloc(&d_softmax_sum, softmax_bytes));
     encoder_note_alloc(softmax_bytes);
-
     buffers_allocated = true;
 }
 
@@ -250,7 +811,6 @@ static void free_encoder_buffers(void) {
     encoder_note_free(encoder_softmax_bytes);
     cudaFree(d_softmax_sum);
     encoder_note_free(encoder_softmax_bytes);
-
     d_q_buf = NULL;
     d_k_buf = NULL;
     d_v_buf = NULL;
@@ -273,33 +833,94 @@ static void free_encoder_buffers(void) {
     buffers_allocated = false;
 }
 
-static void encoder_attention_slice(cublasHandle_t handle,
-                                    __nv_bfloat16 *q_slice,
-                                    __nv_bfloat16 *k_slice,
-                                    __nv_bfloat16 *v_slice,
-                                    __nv_bfloat16 *out_slice,
-                                    int seq_len,
-                                    int hidden_dim,
-                                    int num_heads,
-                                    int head_dim) {
+static size_t encoder_fa_pipeline_dynamic_smem_bytes(void) {
+    return encoder_fa_pipeline_required_smem_bytes();
+}
+
+static int encoder_fa_configure_pipeline_kernel(void) {
+    static int cached = -1;
+
+    if (cached >= 0) {
+        return cached;
+    }
+
+    size_t smem_bytes = encoder_fa_pipeline_dynamic_smem_bytes();
+    if (smem_bytes > (size_t)INT_MAX) {
+        cached = 0;
+        return cached;
+    }
+
+    cudaError_t st = cudaFuncSetAttribute(
+        encoder_flash_attention_tile_kernel_pipelined,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)smem_bytes);
+    if (st != cudaSuccess) {
+        fprintf(stderr,
+                "ENCODER_FA_PIPELINED disable: set dynamic smem=%zu failed (%s)\n",
+                smem_bytes,
+                cudaGetErrorString(st));
+        cached = 0;
+        return cached;
+    }
+
+    (void)cudaFuncSetAttribute(encoder_flash_attention_tile_kernel_pipelined,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               100);
+
+    cached = 1;
+    return cached;
+}
+
+static void encoder_attention_flash_simple_launch(__nv_bfloat16 *q_slice,
+                                                  __nv_bfloat16 *k_slice,
+                                                  __nv_bfloat16 *v_slice,
+                                                  __nv_bfloat16 *out_slice,
+                                                  int seq_len,
+                                                  int hidden_dim,
+                                                  int num_heads) {
+    dim3 block(ENCODER_FA_THREADS);
+    dim3 grid((seq_len + ENCODER_FA_Q_TILE - 1) / ENCODER_FA_Q_TILE, num_heads);
+    encoder_flash_attention_tile_kernel_simple<<<grid, block>>>(
+        q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static int encoder_attention_flash_pipeline_launch(__nv_bfloat16 *q_slice,
+                                                   __nv_bfloat16 *k_slice,
+                                                   __nv_bfloat16 *v_slice,
+                                                   __nv_bfloat16 *out_slice,
+                                                   int seq_len,
+                                                   int hidden_dim,
+                                                   int num_heads) {
+    size_t dyn_smem_bytes;
+    dim3 block;
+    dim3 grid;
+
+    if (!encoder_fa_configure_pipeline_kernel()) {
+        return 0;
+    }
+
+    dyn_smem_bytes = encoder_fa_pipeline_dynamic_smem_bytes();
+    block = dim3(ENCODER_FA_PIPE_THREADS);
+    grid = dim3((seq_len + ENCODER_FA_PIPE_Q_TILE - 1) / ENCODER_FA_PIPE_Q_TILE, num_heads);
+    encoder_flash_attention_tile_kernel_pipelined<<<grid, block, dyn_smem_bytes>>>(
+        q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
+    CUDA_CHECK(cudaGetLastError());
+    return 1;
+}
+
+static void encoder_attention_cublas(cublasHandle_t handle,
+                                     __nv_bfloat16 *q_slice,
+                                     __nv_bfloat16 *k_slice,
+                                     __nv_bfloat16 *v_slice,
+                                     __nv_bfloat16 *out_slice,
+                                     int seq_len,
+                                     int hidden_dim,
+                                     int num_heads,
+                                     int head_dim) {
     float alpha_f = 1.0f / sqrtf((float)head_dim);
     float beta_f = 0.0f;
     float one_f = 1.0f;
-
-    if (seq_len <= 0) {
-        return;
-    }
-
-    rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
-
-    if (head_dim == ENCODER_FA_HEAD_DIM && seq_len >= 128) {
-        dim3 block(ENCODER_FA_THREADS);
-        dim3 grid((seq_len + ENCODER_FA_Q_TILE - 1) / ENCODER_FA_Q_TILE, num_heads);
-        encoder_flash_attention_tile_kernel<<<grid, block>>>(
-            q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
 
     cublasGemmStridedBatchedEx(
         handle, CUBLAS_OP_T, CUBLAS_OP_N,
@@ -324,6 +945,155 @@ static void encoder_attention_slice(cublasHandle_t handle,
         out_slice, CUDA_R_16BF, hidden_dim, head_dim,
         num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT
     );
+}
+
+static float encoder_bf16_bits_to_float(uint16_t bits) {
+    uint32_t u = ((uint32_t)bits) << 16;
+    float f = 0.0f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void encoder_attention_compare_once(cublasHandle_t handle,
+                                           __nv_bfloat16 *q_slice,
+                                           __nv_bfloat16 *k_slice,
+                                           __nv_bfloat16 *v_slice,
+                                           __nv_bfloat16 *fa_out_slice,
+                                           int seq_len,
+                                           int hidden_dim,
+                                           int num_heads,
+                                           int head_dim,
+                                           int inputs_are_rope_applied) {
+    size_t elems = (size_t)seq_len * (size_t)hidden_dim;
+    size_t bytes = elems * sizeof(__nv_bfloat16);
+    __nv_bfloat16 *ref_out_slice = NULL;
+    __nv_bfloat16 *q_ref_slice = NULL;
+    __nv_bfloat16 *k_ref_slice = NULL;
+    __nv_bfloat16 *q_ref_input = q_slice;
+    __nv_bfloat16 *k_ref_input = k_slice;
+    uint16_t *host_fa = NULL;
+    uint16_t *host_ref = NULL;
+    double max_abs = 0.0;
+    double mean_abs = 0.0;
+    size_t max_idx = 0;
+    float max_fa = 0.0f;
+    float max_ref = 0.0f;
+
+    if (elems == 0) {
+        return;
+    }
+
+    encoder_attention_note_compare();
+
+    if (!inputs_are_rope_applied) {
+        CUDA_CHECK(cudaMalloc(&q_ref_slice, bytes));
+        CUDA_CHECK(cudaMalloc(&k_ref_slice, bytes));
+        CUDA_CHECK(cudaMemcpy(q_ref_slice, q_slice, bytes, cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(k_ref_slice, k_slice, bytes, cudaMemcpyDeviceToDevice));
+        rope_encoder(q_ref_slice, k_ref_slice, seq_len, num_heads, head_dim, 0.5f);
+        q_ref_input = q_ref_slice;
+        k_ref_input = k_ref_slice;
+    }
+
+    CUDA_CHECK(cudaMalloc(&ref_out_slice, bytes));
+    encoder_attention_cublas(handle, q_ref_input, k_ref_input, v_slice, ref_out_slice,
+                             seq_len, hidden_dim, num_heads, head_dim);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    host_fa = (uint16_t *)malloc(bytes);
+    host_ref = (uint16_t *)malloc(bytes);
+    if (host_fa == NULL || host_ref == NULL) {
+        fprintf(stderr, "ENCODER_FA_COMPARE alloc failed bytes=%zu\n", bytes);
+        goto cleanup;
+    }
+
+    CUDA_CHECK(cudaMemcpy(host_fa, fa_out_slice, bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host_ref, ref_out_slice, bytes, cudaMemcpyDeviceToHost));
+
+    for (size_t i = 0; i < elems; i++) {
+        float fa = encoder_bf16_bits_to_float(host_fa[i]);
+        float ref = encoder_bf16_bits_to_float(host_ref[i]);
+        double d = fabs((double)fa - (double)ref);
+        mean_abs += d;
+        if (d > max_abs) {
+            max_abs = d;
+            max_idx = i;
+            max_fa = fa;
+            max_ref = ref;
+        }
+    }
+    mean_abs /= (double)elems;
+
+    fprintf(stderr,
+            "ENCODER_FA_COMPARE seq_len=%d hidden=%d heads=%d head_dim=%d "
+            "max_abs=%.6f mean_abs=%.6f idx=%zu fa=%.6f ref=%.6f\n",
+            seq_len, hidden_dim, num_heads, head_dim,
+            max_abs, mean_abs, max_idx, (double)max_fa, (double)max_ref);
+
+cleanup:
+    free(host_fa);
+    free(host_ref);
+    if (q_ref_slice != NULL) {
+        cudaFree(q_ref_slice);
+    }
+    if (k_ref_slice != NULL) {
+        cudaFree(k_ref_slice);
+    }
+    if (ref_out_slice != NULL) {
+        cudaFree(ref_out_slice);
+    }
+}
+
+static void encoder_attention_slice(cublasHandle_t handle,
+                                    __nv_bfloat16 *q_slice,
+                                    __nv_bfloat16 *k_slice,
+                                    __nv_bfloat16 *v_slice,
+                                    __nv_bfloat16 *out_slice,
+                                    int seq_len,
+                                    int hidden_dim,
+                                    int num_heads,
+                                    int head_dim) {
+    int can_pipeline;
+    int can_simple;
+    int used_fa = 0;
+    int used_pipeline = 0;
+
+    if (seq_len <= 0) {
+        return;
+    }
+
+    can_pipeline = encoder_fa_pipeline_can_implement(seq_len, hidden_dim, num_heads, head_dim);
+    can_simple = encoder_fa_simple_can_implement(seq_len, hidden_dim, num_heads, head_dim);
+
+    if (can_pipeline && encoder_fa_configure_pipeline_kernel()) {
+        rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
+        used_pipeline = encoder_attention_flash_pipeline_launch(
+            q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
+        used_fa = used_pipeline;
+    }
+
+    if (!used_fa && can_simple) {
+        encoder_attention_flash_simple_launch(
+            q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
+        used_fa = 1;
+        used_pipeline = 0;
+    }
+
+    if (used_fa) {
+        int compare_once = encoder_fa_compare_once_pending();
+        encoder_attention_note_fa(seq_len, num_heads, used_pipeline);
+        if (compare_once) {
+            encoder_attention_compare_once(handle, q_slice, k_slice, v_slice, out_slice,
+                                           seq_len, hidden_dim, num_heads, head_dim,
+                                           used_pipeline);
+        }
+        return;
+    }
+
+    rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
+    encoder_attention_note_cublas(seq_len, num_heads);
+    encoder_attention_cublas(handle, q_slice, k_slice, v_slice, out_slice,
+                             seq_len, hidden_dim, num_heads, head_dim);
 }
 
 static void encoder_forward_internal(
@@ -449,6 +1219,213 @@ extern "C" void encoder_scratch_profile_get(ScratchProfileStats *out_stats) {
         return;
     }
     *out_stats = encoder_scratch_stats;
+}
+
+extern "C" void encoder_attention_profile_reset(void) {
+    memset(&encoder_attention_stats, 0, sizeof(encoder_attention_stats));
+}
+
+extern "C" void encoder_attention_profile_get(EncoderAttentionProfileStats *out_stats) {
+    if (out_stats == NULL) {
+        return;
+    }
+    *out_stats = encoder_attention_stats;
+}
+
+extern "C" void encoder_attention_microbench(void *handle,
+                                             int hidden_dim,
+                                             int num_heads,
+                                             int head_dim,
+                                             const int *seq_lens,
+                                             int n_seq_lens,
+                                             int warmup_iters,
+                                             int iters) {
+    cublasHandle_t cublas_handle = (cublasHandle_t)handle;
+    int max_seq = 0;
+    size_t buf_bytes;
+    __nv_bfloat16 *q = NULL;
+    __nv_bfloat16 *k = NULL;
+    __nv_bfloat16 *v = NULL;
+    __nv_bfloat16 *out = NULL;
+    cudaEvent_t start = NULL;
+    cudaEvent_t stop = NULL;
+    int simple_blocks_per_sm = 0;
+    int pipeline_blocks_per_sm = 0;
+    int sm_count = 0;
+    int pipeline_ready;
+    size_t simple_smem_bytes;
+    size_t pipeline_smem_bytes;
+
+    if (cublas_handle == NULL || seq_lens == NULL || n_seq_lens <= 0) {
+        fprintf(stderr, "ENCODER_ATTN_BENCH invalid args\n");
+        return;
+    }
+    if (hidden_dim <= 0 || num_heads <= 0 || head_dim <= 0) {
+        fprintf(stderr, "ENCODER_ATTN_BENCH invalid dims hidden=%d heads=%d head_dim=%d\n",
+                hidden_dim, num_heads, head_dim);
+        return;
+    }
+    if (iters <= 0) {
+        iters = 1;
+    }
+    if (warmup_iters < 0) {
+        warmup_iters = 0;
+    }
+
+    for (int i = 0; i < n_seq_lens; i++) {
+        if (seq_lens[i] > max_seq) {
+            max_seq = seq_lens[i];
+        }
+    }
+    if (max_seq <= 0) {
+        fprintf(stderr, "ENCODER_ATTN_BENCH no positive seq_len\n");
+        return;
+    }
+
+    simple_smem_bytes = encoder_fa_simple_required_smem_bytes();
+    pipeline_smem_bytes = encoder_fa_pipeline_required_smem_bytes();
+    pipeline_ready = encoder_fa_configure_pipeline_kernel();
+    buf_bytes = (size_t)max_seq * (size_t)hidden_dim * sizeof(__nv_bfloat16);
+
+    allocate_encoder_buffers(max_seq, max_seq);
+
+    CUDA_CHECK(cudaMalloc(&q, buf_bytes));
+    CUDA_CHECK(cudaMalloc(&k, buf_bytes));
+    CUDA_CHECK(cudaMalloc(&v, buf_bytes));
+    CUDA_CHECK(cudaMalloc(&out, buf_bytes));
+    CUDA_CHECK(cudaMemset(q, 0, buf_bytes));
+    CUDA_CHECK(cudaMemset(k, 0, buf_bytes));
+    CUDA_CHECK(cudaMemset(v, 0, buf_bytes));
+    CUDA_CHECK(cudaMemset(out, 0, buf_bytes));
+
+    CUDA_CHECK(cudaEventCreate(&start));
+    CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &simple_blocks_per_sm,
+        encoder_flash_attention_tile_kernel_simple,
+        ENCODER_FA_THREADS,
+        0));
+    if (pipeline_ready) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &pipeline_blocks_per_sm,
+            encoder_flash_attention_tile_kernel_pipelined,
+            ENCODER_FA_PIPE_THREADS,
+            pipeline_smem_bytes));
+    }
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
+
+    fprintf(stderr,
+            "ENCODER_ATTN_BENCH config hidden=%d heads=%d head_dim=%d warmup=%d iters=%d "
+            "simple_smem=%zu pipeline_smem=%zu pipeline_ready=%d sm_count=%d "
+            "occ_blocks_per_sm(simple=%d,pipeline=%d)\n",
+            hidden_dim, num_heads, head_dim, warmup_iters, iters,
+            simple_smem_bytes, pipeline_smem_bytes, pipeline_ready, sm_count,
+            simple_blocks_per_sm, pipeline_blocks_per_sm);
+
+    for (int idx = 0; idx < n_seq_lens; idx++) {
+        int seq = seq_lens[idx];
+        float cublas_ms = 0.0f;
+        float cublas_rope_ms = 0.0f;
+        float simple_ms = 0.0f;
+        float pipeline_ms = -1.0f;
+        float speedup_simple = 0.0f;
+        float speedup_pipeline = 0.0f;
+
+        if (seq <= 0 || seq > max_seq) {
+            continue;
+        }
+
+        for (int i = 0; i < warmup_iters; i++) {
+            encoder_attention_cublas(cublas_handle, q, k, v, out, seq, hidden_dim, num_heads, head_dim);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < iters; i++) {
+            encoder_attention_cublas(cublas_handle, q, k, v, out, seq, hidden_dim, num_heads, head_dim);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        CUDA_CHECK(cudaEventElapsedTime(&cublas_ms, start, stop));
+        cublas_ms /= (float)iters;
+
+        for (int i = 0; i < warmup_iters; i++) {
+            rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+            encoder_attention_cublas(cublas_handle, q, k, v, out, seq, hidden_dim, num_heads, head_dim);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < iters; i++) {
+            rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+            encoder_attention_cublas(cublas_handle, q, k, v, out, seq, hidden_dim, num_heads, head_dim);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        CUDA_CHECK(cudaEventElapsedTime(&cublas_rope_ms, start, stop));
+        cublas_rope_ms /= (float)iters;
+
+        for (int i = 0; i < warmup_iters; i++) {
+            encoder_attention_flash_simple_launch(q, k, v, out, seq, hidden_dim, num_heads);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < iters; i++) {
+            encoder_attention_flash_simple_launch(q, k, v, out, seq, hidden_dim, num_heads);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+        CUDA_CHECK(cudaEventElapsedTime(&simple_ms, start, stop));
+        simple_ms /= (float)iters;
+
+        if (pipeline_ready) {
+            for (int i = 0; i < warmup_iters; i++) {
+                rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+                (void)encoder_attention_flash_pipeline_launch(q, k, v, out, seq, hidden_dim, num_heads);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int i = 0; i < iters; i++) {
+                rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+                (void)encoder_attention_flash_pipeline_launch(q, k, v, out, seq, hidden_dim, num_heads);
+            }
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            CUDA_CHECK(cudaEventElapsedTime(&pipeline_ms, start, stop));
+            pipeline_ms /= (float)iters;
+        }
+
+        if (simple_ms > 0.0f) {
+            speedup_simple = cublas_rope_ms / simple_ms;
+        }
+        if (pipeline_ms > 0.0f) {
+            speedup_pipeline = cublas_rope_ms / pipeline_ms;
+        }
+
+        fprintf(stderr,
+                "ENCODER_ATTN_BENCH seq=%d cublas_ms=%.4f cublas_rope_ms=%.4f simple_ms=%.4f simple_speedup=%.3fx "
+                "pipeline_ms=%.4f pipeline_speedup=%.3fx\n",
+                seq, cublas_ms, cublas_rope_ms, simple_ms, speedup_simple,
+                pipeline_ms, speedup_pipeline);
+    }
+
+    CUDA_CHECK(cudaDeviceSynchronize());
+    if (start != NULL) {
+        cudaEventDestroy(start);
+    }
+    if (stop != NULL) {
+        cudaEventDestroy(stop);
+    }
+    if (q != NULL) {
+        cudaFree(q);
+    }
+    if (k != NULL) {
+        cudaFree(k);
+    }
+    if (v != NULL) {
+        cudaFree(v);
+    }
+    if (out != NULL) {
+        cudaFree(out);
+    }
 }
 
 extern "C" void encoder_cleanup(void) {
