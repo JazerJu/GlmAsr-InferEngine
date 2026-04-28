@@ -202,6 +202,8 @@ Infer-engine/
 | `GLMASR_ENCODER_FA_MMA_SCORE` | `0` | Experimental FA-long variant: Tensor Core MMA score + cp.async K/V staging |
 | `GLMASR_ENCODER_FA_WS_TMA` | `0` | Experimental FA-long variant: warp-specialized producer/consumer pipeline (QK MMA producer + online-softmax/PV consumers) |
 | `GLMASR_ENCODER_FA_PV_MMA` | `0` | Experimental FA-long variant: QK and PV both use Tensor Core WMMA; keeps output as unnormalized online-softmax sum until final divide |
+| `GLMASR_ENCODER_FA_PV_MMA_Q32` | `0` | Experimental FA-long variant: 32-row Q tile, 12-warps/CTA, QK and PV both on Tensor Core WMMA |
+| `GLMASR_ENCODER_FA_PV_MMA_2PASS` | `0` | Negative experiment hook: two-pass final-m/l PV-MMA; kept off because it is slower than online PV-MMA |
 | `GLMASR_ENCODER_FA_COMPARE_ONCE` | `0` | One-shot FA vs cuBLAS numerical diff check |
 
 ## COMMANDS
@@ -244,6 +246,10 @@ python3 eval_batch_test.py \
 # Encoder attention microbench (kernel-only curve; no decoder)
 make bench
 ./encoder_attn_bench --seqs 512,768,1024,1280,1499 --warmup 20 --iters 100
+
+# TMA/cp.async copy microbench for encoder K/V tile shapes
+make tma-bench
+./tma_copy_bench 20000
 ```
 
 ## VERIFICATION

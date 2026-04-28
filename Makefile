@@ -10,6 +10,9 @@ TARGET   = glm_asr_infer
 BENCH_TARGET = encoder_attn_bench
 BENCH_SRC    = encoder_attn_bench.cu
 BENCH_OBJ    = $(BUILD)/encoder_attn_bench.o
+TMA_BENCH_TARGET = tma_copy_bench
+TMA_BENCH_SRC    = tma_copy_bench.cu
+TMA_BENCH_OBJ    = $(BUILD)/tma_copy_bench.o
 
 C_SRC    = src/main.c src/audio_io.c src/safetensors.c src/tokenizer.c src/model.c src/engine.c src/kv_pool.c src/sequence.c src/scheduler.c
 CU_SRC   = cuda/kernels.cu cuda/mel.cu cuda/encoder.cu cuda/decoder.cu cuda/nvfp4_cutlass.cu cuda/paged_kv.cu
@@ -31,6 +34,9 @@ $(BUILD)/%.cu.o: cuda/%.cu
 $(BENCH_OBJ): $(BENCH_SRC)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
 
+$(TMA_BENCH_OBJ): $(TMA_BENCH_SRC)
+	$(NVCC) $(NVFLAGS) -std=c++17 -c $< -o $@
+
 $(TARGET): $(C_OBJ) $(CU_OBJ)
 	$(NVCC) $(NVFLAGS) $^ -o $@ $(LDFLAGS)
 
@@ -39,8 +45,13 @@ $(BENCH_TARGET): $(BUILD) $(BENCH_OBJ) $(BUILD)/encoder.cu.o $(BUILD)/kernels.cu
 
 bench: $(BENCH_TARGET)
 
+$(TMA_BENCH_TARGET): $(BUILD) $(TMA_BENCH_OBJ)
+	$(NVCC) $(NVFLAGS) $(TMA_BENCH_OBJ) -o $@ $(LDFLAGS) -lcuda
+
+tma-bench: $(TMA_BENCH_TARGET)
+
 clean:
-	rm -rf $(BUILD) $(TARGET) $(BENCH_TARGET)
+	rm -rf $(BUILD) $(TARGET) $(BENCH_TARGET) $(TMA_BENCH_TARGET)
 
 run: $(TARGET)
 	./$(TARGET) \
@@ -48,4 +59,4 @@ run: $(TARGET)
 		--audio /data/fwsr/glm-asr/audio_raw.bin \
 		--mel-filters /data/fwsr/glm-asr/mel_filters.bin
 
-.PHONY: all bench clean run
+.PHONY: all bench tma-bench clean run
