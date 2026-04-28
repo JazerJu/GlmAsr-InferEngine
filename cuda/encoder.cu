@@ -938,6 +938,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
     __shared__ float sh_l[ENCODER_FA_Q_TILE];
     __shared__ float sh_alpha[ENCODER_FA_Q_TILE];
 
+    int lane = threadIdx.x & (WARP_SIZE - 1);
     int warp = threadIdx.x / WARP_SIZE;
     int q_start = blockIdx.x * ENCODER_FA_Q_TILE;
     int head = blockIdx.y;
@@ -1054,33 +1055,38 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
         }
         __syncthreads();
 
-        if (threadIdx.x < ENCODER_FA_Q_TILE) {
-            int row = threadIdx.x;
-            float row_max = -INFINITY;
+        if (threadIdx.x < ENCODER_FA_Q_TILE * ENCODER_FA_PV_MMA_K_TILE) {
+            int row = threadIdx.x / ENCODER_FA_PV_MMA_K_TILE;
+            int tk = threadIdx.x & (ENCODER_FA_PV_MMA_K_TILE - 1);
+            unsigned subgroup_mask = ((lane / ENCODER_FA_SUBGROUP_SIZE) == 0) ? 0x0000ffffu : 0xffff0000u;
             float old_m = sh_m[row];
             float old_l = sh_l[row];
+            float score = (tk < tile_len) ? sh_scores[row][tk] : -INFINITY;
+            float row_max = score;
             float new_m;
-            float alpha;
-            float p_sum = 0.0f;
-            for (int tk = 0; tk < ENCODER_FA_PV_MMA_K_TILE; tk++) {
-                if (tk < tile_len) {
-                    float score = sh_scores[row][tk];
-                    row_max = fmaxf(row_max, score);
-                }
+            float p = 0.0f;
+            float p_sum;
+
+#pragma unroll
+            for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
+                row_max = fmaxf(row_max, __shfl_xor_sync(subgroup_mask, row_max, offset));
             }
             new_m = fmaxf(old_m, row_max);
-            alpha = (old_l > 0.0f) ? encoder_fa_fast_exp(old_m - new_m) : 0.0f;
-            for (int tk = 0; tk < ENCODER_FA_PV_MMA_K_TILE; tk++) {
-                float p = 0.0f;
-                if (tk < tile_len) {
-                    p = encoder_fa_fast_exp(sh_scores[row][tk] - new_m);
-                    p_sum += p;
-                }
-                sh_prob[row][tk] = __float2bfloat16_rn(p);
+            if (tk < tile_len) {
+                p = encoder_fa_fast_exp(score - new_m);
             }
-            sh_m[row] = new_m;
-            sh_l[row] = old_l * alpha + p_sum;
-            sh_alpha[row] = alpha;
+            p_sum = p;
+#pragma unroll
+            for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
+                p_sum += __shfl_xor_sync(subgroup_mask, p_sum, offset);
+            }
+            sh_prob[row][tk] = __float2bfloat16_rn(p);
+            if (tk == 0) {
+                float alpha = (old_l > 0.0f) ? encoder_fa_fast_exp(old_m - new_m) : 0.0f;
+                sh_m[row] = new_m;
+                sh_l[row] = old_l * alpha + p_sum;
+                sh_alpha[row] = alpha;
+            }
         }
         __syncthreads();
 
