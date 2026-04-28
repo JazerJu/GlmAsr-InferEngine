@@ -120,6 +120,7 @@ static void free_encoder_buffers(void);
 #define ENCODER_FA_PV_MMA_K_TILE 16
 #define ENCODER_FA_PV_MMA_SCORE_TILE 16
 #define ENCODER_FA_PV_MMA_SCORE_STRIDE (ENCODER_FA_PV_MMA_K_TILE + 8)
+#define ENCODER_FA_PV_MMA_K_STRIDE (ENCODER_FA_HEAD_DIM + 8)
 #define ENCODER_FA_PV_MMA_N_TILE 16
 #define ENCODER_FA_PV_MMA_N_WARPS (ENCODER_FA_HEAD_DIM / ENCODER_FA_PV_MMA_N_TILE)
 #define ENCODER_FA_PV_MMA_PROB_STRIDE (ENCODER_FA_PV_MMA_K_TILE + 8)
@@ -928,7 +929,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
     (void)num_heads;
 #else
     __shared__ __align__(16) __nv_bfloat16 sh_q[ENCODER_FA_Q_TILE][ENCODER_FA_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 sh_k[2][ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __align__(16) __nv_bfloat16 sh_k[2][ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_PV_MMA_K_STRIDE];
     __shared__ __align__(16) __nv_bfloat162 sh_v[2][ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD];
     __shared__ __align__(16) float sh_scores[ENCODER_FA_Q_TILE][ENCODER_FA_PV_MMA_SCORE_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 sh_prob[ENCODER_FA_Q_TILE][ENCODER_FA_PV_MMA_PROB_STRIDE];
@@ -1042,7 +1043,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
                 nvcuda::wmma::fill_fragment(c_frag, 0.0f);
                 for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
                     nvcuda::wmma::load_matrix_sync(a_frag, &sh_q[0][d], ENCODER_FA_HEAD_DIM);
-                    nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[stage][sub][d], ENCODER_FA_HEAD_DIM);
+                    nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[stage][sub][d], ENCODER_FA_PV_MMA_K_STRIDE);
                     nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
                 }
                 nvcuda::wmma::store_matrix_sync(&sh_scores[0][sub],
