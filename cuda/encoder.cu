@@ -121,6 +121,7 @@ static void free_encoder_buffers(void);
 #define ENCODER_FA_PV_MMA_SCORE_TILE 16
 #define ENCODER_FA_PV_MMA_N_TILE 16
 #define ENCODER_FA_PV_MMA_N_WARPS (ENCODER_FA_HEAD_DIM / ENCODER_FA_PV_MMA_N_TILE)
+#define ENCODER_FA_PV_MMA_ACC_STRIDE (ENCODER_FA_HEAD_DIM + 8)
 #define ENCODER_FA_DEFAULT_MIN_SEQ 1500
 #define ENCODER_FA_DEFAULT_LONG_MIN_SEQ ENCODER_FA_DEFAULT_MIN_SEQ
 #define ENCODER_FA_DEFAULT_SMEM_LIMIT (99 * 1024)
@@ -929,7 +930,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
     __shared__ __align__(16) __nv_bfloat162 sh_v[2][ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD];
     __shared__ __align__(16) float sh_scores[ENCODER_FA_Q_TILE][ENCODER_FA_PV_MMA_K_TILE];
     __shared__ __align__(16) __nv_bfloat16 sh_prob[ENCODER_FA_Q_TILE][ENCODER_FA_PV_MMA_K_TILE];
-    __shared__ __align__(16) float sh_acc[ENCODER_FA_Q_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __align__(16) float sh_acc[ENCODER_FA_Q_TILE][ENCODER_FA_PV_MMA_ACC_STRIDE];
     __shared__ float sh_m[ENCODER_FA_Q_TILE];
     __shared__ float sh_l[ENCODER_FA_Q_TILE];
     __shared__ float sh_alpha[ENCODER_FA_Q_TILE];
@@ -1109,7 +1110,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
                                    float> pv_frag;
             nvcuda::wmma::load_matrix_sync(pv_frag,
                                            &sh_acc[0][n_col],
-                                           ENCODER_FA_HEAD_DIM,
+                                           ENCODER_FA_PV_MMA_ACC_STRIDE,
                                            nvcuda::wmma::mem_row_major);
             for (int sub = 0; sub < ENCODER_FA_PV_MMA_K_TILE; sub += ENCODER_FA_PV_MMA_SCORE_TILE) {
                 if (sub >= tile_len) {
@@ -1121,7 +1122,7 @@ __global__ void encoder_flash_attention_tile_kernel_pv_mma(
             }
             nvcuda::wmma::store_matrix_sync(&sh_acc[0][n_col],
                                             pv_frag,
-                                            ENCODER_FA_HEAD_DIM,
+                                            ENCODER_FA_PV_MMA_ACC_STRIDE,
                                             nvcuda::wmma::mem_row_major);
         }
         __syncthreads();
