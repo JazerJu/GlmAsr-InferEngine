@@ -211,6 +211,7 @@ static void engine_profile_reset(Engine *eng) {
 
     if (enabled) {
         encoder_scratch_profile_reset();
+        encoder_attention_profile_reset();
         decoder_scratch_profile_reset();
         decoder_decode_kernel_profile_reset();
         decoder_prefill_kernel_profile_reset();
@@ -219,6 +220,7 @@ static void engine_profile_reset(Engine *eng) {
 
 static void engine_profile_report(Engine *eng, const char *scope) {
     ScratchProfileStats encoder_stats;
+    EncoderAttentionProfileStats encoder_attn_stats;
     ScratchProfileStats decoder_stats;
     DecodeKernelProfileStats decode_kernel_stats;
     PrefillKernelProfileStats prefill_kernel_stats;
@@ -229,10 +231,12 @@ static void engine_profile_report(Engine *eng, const char *scope) {
     }
 
     memset(&encoder_stats, 0, sizeof(encoder_stats));
+    memset(&encoder_attn_stats, 0, sizeof(encoder_attn_stats));
     memset(&decoder_stats, 0, sizeof(decoder_stats));
     memset(&decode_kernel_stats, 0, sizeof(decode_kernel_stats));
     memset(&prefill_kernel_stats, 0, sizeof(prefill_kernel_stats));
     encoder_scratch_profile_get(&encoder_stats);
+    encoder_attention_profile_get(&encoder_attn_stats);
     decoder_scratch_profile_get(&decoder_stats);
     decoder_decode_kernel_profile_get(&decode_kernel_stats);
     decoder_prefill_kernel_profile_get(&prefill_kernel_stats);
@@ -378,6 +382,23 @@ static void engine_profile_report(Engine *eng, const char *scope) {
             (double) encoder_stats.free_bytes / (1024.0 * 1024.0),
             (double) encoder_stats.current_bytes / (1024.0 * 1024.0),
             (double) encoder_stats.peak_bytes / (1024.0 * 1024.0));
+    fprintf(stderr,
+            "  encoder_attn_paths fa_calls=%" PRIu64
+            " simple_calls=%" PRIu64
+            " pipeline_calls=%" PRIu64
+            " fa_rows=%" PRIu64
+            " fa_score_melems=%.3f cublas_calls=%" PRIu64
+            " cublas_rows=%" PRIu64 " cublas_score_melems=%.3f"
+            " compare_calls=%" PRIu64 "\n",
+            encoder_attn_stats.fa_calls,
+            encoder_attn_stats.fa_simple_calls,
+            encoder_attn_stats.fa_pipeline_calls,
+            encoder_attn_stats.fa_rows,
+            (double) encoder_attn_stats.fa_score_elems / 1000000.0,
+            encoder_attn_stats.cublas_calls,
+            encoder_attn_stats.cublas_rows,
+            (double) encoder_attn_stats.cublas_score_elems / 1000000.0,
+            encoder_attn_stats.compare_calls);
     fprintf(stderr,
             "  decoder_scratch alloc_calls=%" PRIu64 " free_calls=%" PRIu64
             " alloc_mb=%.3f free_mb=%.3f live_mb=%.3f peak_mb=%.3f\n",

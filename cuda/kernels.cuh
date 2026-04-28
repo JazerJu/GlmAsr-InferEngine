@@ -108,6 +108,12 @@ void encoder_forward_packed(cublasHandle_t handle, const WeightStore *ws,
                             int num_seqs, const int *seq_lens,
                             const int *seq_offsets,
                             const ModelConfig *cfg);
+void encoder_attention_profile_reset(void);
+void encoder_attention_profile_get(EncoderAttentionProfileStats *out_stats);
+void encoder_attention_microbench(void *handle,
+                                  int hidden_dim, int num_heads, int head_dim,
+                                  const int *seq_lens, int n_seq_lens,
+                                  int warmup_iters, int iters);
 
 void decoder_prefill(cublasHandle_t handle, const WeightStore *ws,
                      __nv_bfloat16 *hidden, int seq_len,

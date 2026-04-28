@@ -106,6 +106,12 @@ extern void encoder_forward_packed(void *handle, const void *ws,
 
 extern void encoder_scratch_profile_reset(void);
 extern void encoder_scratch_profile_get(ScratchProfileStats *out_stats);
+extern void encoder_attention_profile_reset(void);
+extern void encoder_attention_profile_get(EncoderAttentionProfileStats *out_stats);
+extern void encoder_attention_microbench(void *handle,
+                                         int hidden_dim, int num_heads, int head_dim,
+                                         const int *seq_lens, int n_seq_lens,
+                                         int warmup_iters, int iters);
 extern void encoder_cleanup(void);
 
 extern void decoder_prefill(void *handle, const void *ws,

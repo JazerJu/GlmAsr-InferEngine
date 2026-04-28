@@ -104,6 +104,18 @@ typedef struct {
 } ScratchProfileStats;
 
 typedef struct {
+    uint64_t fa_calls;
+    uint64_t fa_simple_calls;
+    uint64_t fa_pipeline_calls;
+    uint64_t fa_rows;
+    uint64_t fa_score_elems;
+    uint64_t cublas_calls;
+    uint64_t cublas_rows;
+    uint64_t cublas_score_elems;
+    uint64_t compare_calls;
+} EncoderAttentionProfileStats;
+
+typedef struct {
     uint64_t qkv_ns_total;
     uint64_t qkv_ns_max;
     uint64_t cache_ns_total;

@@ -394,7 +394,7 @@ __global__ void rope_encoder_kernel(
     float sin_v    = sinf(theta);
 
     /* Apply to Q */
-    {
+    if (q != NULL) {
         __nv_bfloat16 *q_head = q + seq_idx * num_heads * head_dim + head_idx * head_dim;
         float q0 = __bfloat162float(q_head[dim_idx]);
         float q1 = __bfloat162float(q_head[dim_idx + half]);

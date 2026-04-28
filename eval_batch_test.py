@@ -27,7 +27,7 @@ import soundfile as sf
 HF_CACHE = "/data/.cache/huggingface"
 ARROW_DIR = os.path.join(
     HF_CACHE,
-    "hub/datasets/hf-audio___esb-datasets-test-only-sorted/librispeech/0.0.0/f04e38ac30d7f497f7cb58a29c4996e81f2c4e67",
+    "datasets/hf-audio___esb-datasets-test-only-sorted/librispeech/0.0.0/f04e38ac30d7f497f7cb58a29c4996e81f2c4e67",
 )
 
 SPLIT_TO_FILE = {

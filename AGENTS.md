@@ -200,6 +200,8 @@ Infer-engine/
 | `GLMASR_ENCODER_FA_LONG_MIN_SEQ` | `1500` | Seq threshold for FA-long (pipelined kernel), clamped >= medium |
 | `GLMASR_ENCODER_FA_PIPELINED` | `0` | Enable FA-long (pipelined dynamic-smem kernel) |
 | `GLMASR_ENCODER_FA_MMA_SCORE` | `0` | Experimental FA-long variant: Tensor Core MMA score + cp.async K/V staging |
+| `GLMASR_ENCODER_FA_WS_TMA` | `0` | Experimental FA-long variant: warp-specialized producer/consumer pipeline (QK MMA producer + online-softmax/PV consumers) |
+| `GLMASR_ENCODER_FA_PV_MMA` | `0` | Experimental FA-long variant: QK and PV both use Tensor Core WMMA; keeps output as unnormalized online-softmax sum until final divide |
 | `GLMASR_ENCODER_FA_COMPARE_ONCE` | `0` | One-shot FA vs cuBLAS numerical diff check |
 
 ## COMMANDS
