@@ -150,9 +150,10 @@ static void free_encoder_buffers(void);
 #define ENCODER_FA_Q32_TMA_WARPS 9
 #define ENCODER_FA_Q32_TMA_THREADS (ENCODER_FA_Q32_TMA_WARPS * WARP_SIZE)
 #define ENCODER_FA_Q32_TMA_CONSUMER_WARPS (ENCODER_FA_Q32_TMA_WARPS - 1)
-#define ENCODER_FA_Q32_TMA_BYTES (ENCODER_FA_PV_MMA_K_TILE * ENCODER_FA_HEAD_DIM * (int)sizeof(__nv_bfloat16) * 2)
-#define ENCODER_FA_Q32_TMA_SCORE_STRIDE ENCODER_FA_PV_MMA_K_TILE
-#define ENCODER_FA_Q32_TMA_PROB_STRIDE ENCODER_FA_PV_MMA_K_TILE
+#define ENCODER_FA_Q32_TMA_K_TILE 32
+#define ENCODER_FA_Q32_TMA_BYTES (ENCODER_FA_Q32_TMA_K_TILE * ENCODER_FA_HEAD_DIM * (int)sizeof(__nv_bfloat16) * 2)
+#define ENCODER_FA_Q32_TMA_SCORE_STRIDE ENCODER_FA_Q32_TMA_K_TILE
+#define ENCODER_FA_Q32_TMA_PROB_STRIDE ENCODER_FA_Q32_TMA_K_TILE
 #define ENCODER_FA_DEFAULT_MIN_SEQ 1500
 #define ENCODER_FA_DEFAULT_LONG_MIN_SEQ ENCODER_FA_DEFAULT_MIN_SEQ
 #define ENCODER_FA_DEFAULT_SMEM_LIMIT (99 * 1024)
@@ -1732,41 +1733,29 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_tma(
     (void)num_heads;
 #else
     __shared__ __align__(16) __nv_bfloat16 sh_q[ENCODER_FA_Q32_TILE][ENCODER_FA_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 sh_k[ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat16 sh_v[2][ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_DIM];
-    __shared__ __align__(16) __nv_bfloat162 sh_v_pad[ENCODER_FA_PV_MMA_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD];
+    __shared__ __align__(16) __nv_bfloat16 sh_k[ENCODER_FA_Q32_TMA_K_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __align__(16) __nv_bfloat16 sh_v[ENCODER_FA_Q32_TMA_K_TILE][ENCODER_FA_HEAD_DIM];
     __shared__ __align__(16) float sh_scores[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_TMA_SCORE_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 sh_prob[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_TMA_PROB_STRIDE];
     __shared__ __align__(16) float sh_acc[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_ACC_STRIDE];
     __shared__ float sh_m[ENCODER_FA_Q32_TILE];
     __shared__ float sh_l[ENCODER_FA_Q32_TILE];
     __shared__ float sh_alpha[ENCODER_FA_Q32_TILE];
-    __shared__ encoder_tma_barrier_t sh_tma_bar[2];
-    __shared__ encoder_tma_barrier_t sh_consumer_bar;
-    __shared__ volatile unsigned int sh_done_mask[2];
-    __shared__ volatile int sh_tile_len[2];
-    __shared__ volatile int sh_qk_done_epoch;
+    __shared__ encoder_tma_barrier_t sh_tma_bar;
+    __shared__ volatile int sh_tile_len;
 
     int lane = threadIdx.x & (WARP_SIZE - 1);
     int warp = threadIdx.x / WARP_SIZE;
     int consumer_warp = warp - 1;
     int q_start = blockIdx.x * ENCODER_FA_Q32_TILE;
     int head = blockIdx.y;
-    const unsigned int full_done_mask = (1u << ENCODER_FA_Q32_TMA_CONSUMER_WARPS) - 1u;
-
     if (head >= num_heads) {
         return;
     }
 
     if (threadIdx.x == 0) {
-        init(&sh_tma_bar[0], ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE);
-        init(&sh_tma_bar[1], ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE);
-        init(&sh_consumer_bar, ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE);
-        sh_done_mask[0] = full_done_mask;
-        sh_done_mask[1] = full_done_mask;
-        sh_tile_len[0] = 0;
-        sh_tile_len[1] = 0;
-        sh_qk_done_epoch = 0;
+        init(&sh_tma_bar, ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE);
+        sh_tile_len = 0;
     }
     __syncthreads();
 
@@ -1789,192 +1778,156 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_tma(
     }
     __syncthreads();
 
-    if (warp == 0 && lane == 0) {
-        int tile_len0 = seq_len < ENCODER_FA_PV_MMA_K_TILE ? seq_len : ENCODER_FA_PV_MMA_K_TILE;
-        cuda::device::barrier_expect_tx(sh_tma_bar[0], ENCODER_FA_Q32_TMA_BYTES);
-        encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_k[0][0],
-                                                              k_map,
-                                                              head * ENCODER_FA_HEAD_DIM,
-                                                              0,
-                                                              sh_tma_bar[0]);
-        encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_v[0][0][0],
-                                                              v_map,
-                                                              head * ENCODER_FA_HEAD_DIM,
-                                                              0,
-                                                              sh_tma_bar[0]);
-        sh_tile_len[0] = tile_len0;
-        sh_done_mask[0] = 0u;
-    }
-
-    int num_tiles = (seq_len + ENCODER_FA_PV_MMA_K_TILE - 1) / ENCODER_FA_PV_MMA_K_TILE;
+    int num_tiles = (seq_len + ENCODER_FA_Q32_TMA_K_TILE - 1) / ENCODER_FA_Q32_TMA_K_TILE;
     for (int tile_idx = 0; tile_idx < num_tiles; tile_idx++) {
-        int stage = tile_idx & 1;
-        int k_start = tile_idx * ENCODER_FA_PV_MMA_K_TILE;
-
-        if (warp == 0) {
-            int next_tile_idx = tile_idx + 1;
-            if (next_tile_idx < num_tiles && lane == 0) {
-                int next_stage = stage ^ 1;
-                int next_k_start = next_tile_idx * ENCODER_FA_PV_MMA_K_TILE;
-                int next_tile_len = seq_len - next_k_start;
-                if (next_tile_len > ENCODER_FA_PV_MMA_K_TILE) {
-                    next_tile_len = ENCODER_FA_PV_MMA_K_TILE;
-                }
-                while (sh_done_mask[next_stage] != full_done_mask) {
-                    __nanosleep(8);
-                }
-                while (sh_qk_done_epoch < tile_idx + 1) {
-                    __nanosleep(8);
-                }
-                cuda::device::barrier_expect_tx(sh_tma_bar[next_stage], ENCODER_FA_Q32_TMA_BYTES);
-                encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_k[0][0],
-                                                                      k_map,
-                                                                      head * ENCODER_FA_HEAD_DIM,
-                                                                      next_k_start,
-                                                                      sh_tma_bar[next_stage]);
-                encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_v[next_stage][0][0],
-                                                                      v_map,
-                                                                      head * ENCODER_FA_HEAD_DIM,
-                                                                      next_k_start,
-                                                                      sh_tma_bar[next_stage]);
-                sh_tile_len[next_stage] = next_tile_len;
-                sh_done_mask[next_stage] = 0u;
+        int k_start = tile_idx * ENCODER_FA_Q32_TMA_K_TILE;
+        if (warp == 0 && lane == 0) {
+            int next_tile_len = seq_len - k_start;
+            if (next_tile_len > ENCODER_FA_Q32_TMA_K_TILE) {
+                next_tile_len = ENCODER_FA_Q32_TMA_K_TILE;
             }
-            continue;
+            cuda::device::barrier_expect_tx(sh_tma_bar, ENCODER_FA_Q32_TMA_BYTES);
+            encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_k[0][0],
+                                                                  k_map,
+                                                                  head * ENCODER_FA_HEAD_DIM,
+                                                                  k_start,
+                                                                  sh_tma_bar);
+            encoder_cde::cp_async_bulk_tensor_2d_global_to_shared(&sh_v[0][0],
+                                                                  v_map,
+                                                                  head * ENCODER_FA_HEAD_DIM,
+                                                                  k_start,
+                                                                  sh_tma_bar);
+            sh_tile_len = next_tile_len;
         }
 
-        sh_tma_bar[stage].arrive_and_wait();
-        int tile_len = sh_tile_len[stage];
-        if (consumer_warp >= 2) {
-            int copy_lane = (consumer_warp - 2) * WARP_SIZE + lane;
-            const __nv_bfloat162 *sh_v_pairs = reinterpret_cast<const __nv_bfloat162 *>(&sh_v[stage][0][0]);
-            for (int idx = copy_lane;
-                 idx < ENCODER_FA_PV_MMA_K_TILE * ENCODER_FA_HEAD_PAIRS;
-                 idx += (ENCODER_FA_Q32_TMA_CONSUMER_WARPS - 2) * WARP_SIZE) {
-                int tk = idx / ENCODER_FA_HEAD_PAIRS;
-                int pair = idx & (ENCODER_FA_HEAD_PAIRS - 1);
-                sh_v_pad[tk][pair] = sh_v_pairs[idx];
+        __syncthreads();
+        if (warp > 0) {
+            sh_tma_bar.arrive_and_wait();
+            int tile_len = sh_tile_len;
+            if (consumer_warp < 2) {
+                int row_base = consumer_warp * ENCODER_FA_Q32_ROW_BLOCK;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       ENCODER_QK_MMA_TILE,
+                                       __nv_bfloat16,
+                                       nvcuda::wmma::row_major> a_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       ENCODER_QK_MMA_TILE,
+                                       __nv_bfloat16,
+                                       nvcuda::wmma::col_major> b_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       ENCODER_QK_MMA_TILE,
+                                       float> c_frag;
+                for (int sub = 0; sub < ENCODER_FA_Q32_TMA_K_TILE; sub += ENCODER_FA_PV_MMA_SCORE_TILE) {
+                    if (sub >= tile_len) {
+                        break;
+                    }
+                    nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+                    for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+                        nvcuda::wmma::load_matrix_sync(a_frag, &sh_q[row_base][d], ENCODER_FA_HEAD_DIM);
+                        nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[sub][d], ENCODER_FA_HEAD_DIM);
+                        nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+                    }
+                    nvcuda::wmma::store_matrix_sync(&sh_scores[row_base][sub],
+                                                    c_frag,
+                                                    ENCODER_FA_Q32_TMA_SCORE_STRIDE,
+                                                    nvcuda::wmma::mem_row_major);
+                }
             }
         }
+        __syncthreads();
 
-        if (consumer_warp < 2) {
-            int row_base = consumer_warp * ENCODER_FA_Q32_ROW_BLOCK;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   ENCODER_QK_MMA_TILE,
-                                   __nv_bfloat16,
-                                   nvcuda::wmma::row_major> a_frag;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   ENCODER_QK_MMA_TILE,
-                                   __nv_bfloat16,
-                                   nvcuda::wmma::col_major> b_frag;
-            nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   ENCODER_QK_MMA_TILE,
-                                   float> c_frag;
-            nvcuda::wmma::fill_fragment(c_frag, 0.0f);
-            for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
-                nvcuda::wmma::load_matrix_sync(a_frag, &sh_q[row_base][d], ENCODER_FA_HEAD_DIM);
-                nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[0][d], ENCODER_FA_HEAD_DIM);
-                nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
-            }
-            nvcuda::wmma::store_matrix_sync(&sh_scores[row_base][0],
-                                            c_frag,
-                                            ENCODER_FA_Q32_TMA_SCORE_STRIDE,
-                                            nvcuda::wmma::mem_row_major);
-        }
-        sh_consumer_bar.arrive_and_wait();
-        if (threadIdx.x == WARP_SIZE) {
-            sh_qk_done_epoch = tile_idx + 1;
-        }
-
-        for (int score_idx = threadIdx.x - WARP_SIZE;
-             score_idx < ENCODER_FA_Q32_TILE * ENCODER_FA_PV_MMA_K_TILE;
-             score_idx += ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE) {
-            int row = score_idx / ENCODER_FA_PV_MMA_K_TILE;
-            int tk = score_idx & (ENCODER_FA_PV_MMA_K_TILE - 1);
-            unsigned subgroup_mask = ((lane / ENCODER_FA_SUBGROUP_SIZE) == 0) ? 0x0000ffffu : 0xffff0000u;
-            float old_m = sh_m[row];
-            float old_l = sh_l[row];
-            float score = (tk < tile_len) ? sh_scores[row][tk] : -INFINITY;
-            float row_max = score;
-            float p = 0.0f;
-            float p_sum;
+        if (warp > 0) {
+            int tile_len = sh_tile_len;
+            for (int score_idx = threadIdx.x - WARP_SIZE;
+                 score_idx < ENCODER_FA_Q32_TILE * ENCODER_FA_Q32_TMA_K_TILE;
+                 score_idx += ENCODER_FA_Q32_TMA_THREADS - WARP_SIZE) {
+                int row = score_idx / ENCODER_FA_Q32_TMA_K_TILE;
+                int tk = score_idx & (ENCODER_FA_Q32_TMA_K_TILE - 1);
+                unsigned subgroup_mask = 0xffffffffu;
+                float old_m = sh_m[row];
+                float old_l = sh_l[row];
+                float score = (tk < tile_len) ? sh_scores[row][tk] : -INFINITY;
+                float row_max = score;
+                float p = 0.0f;
+                float p_sum;
 
 #pragma unroll
-            for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
-                row_max = fmaxf(row_max, __shfl_xor_sync(subgroup_mask, row_max, offset));
-            }
-            float new_m = fmaxf(old_m, row_max);
-            if (tk < tile_len) {
-                p = encoder_fa_fast_exp(score - new_m);
-            }
-            p_sum = p;
-#pragma unroll
-            for (int offset = ENCODER_FA_SUBGROUP_SIZE / 2; offset > 0; offset >>= 1) {
-                p_sum += __shfl_xor_sync(subgroup_mask, p_sum, offset);
-            }
-            sh_prob[row][tk] = __float2bfloat16_rn(p);
-            if (tk == 0) {
-                float alpha = (old_l > 0.0f) ? encoder_fa_fast_exp(old_m - new_m) : 0.0f;
-                sh_m[row] = new_m;
-                sh_l[row] = old_l * alpha + p_sum;
-                sh_alpha[row] = alpha;
-            }
-        }
-        sh_consumer_bar.arrive_and_wait();
-
-        if (consumer_warp < ENCODER_FA_Q32_PV_WARPS) {
-            int row_base = (consumer_warp / ENCODER_FA_PV_MMA_N_WARPS) * ENCODER_FA_Q32_ROW_BLOCK;
-            int n_col = (consumer_warp & (ENCODER_FA_PV_MMA_N_WARPS - 1)) * ENCODER_FA_PV_MMA_N_TILE;
-            const __nv_bfloat16 *sh_v_pad_bf16 = reinterpret_cast<const __nv_bfloat16 *>(&sh_v_pad[0][0]);
-            if (k_start != 0) {
-                for (int idx = lane; idx < ENCODER_FA_Q32_ROW_BLOCK * ENCODER_FA_PV_MMA_N_TILE; idx += WARP_SIZE) {
-                    int row = row_base + idx / ENCODER_FA_PV_MMA_N_TILE;
-                    int col = n_col + idx % ENCODER_FA_PV_MMA_N_TILE;
-                    sh_acc[row][col] *= sh_alpha[row];
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    row_max = fmaxf(row_max, __shfl_xor_sync(subgroup_mask, row_max, offset));
                 }
-                __syncwarp();
+                float new_m = fmaxf(old_m, row_max);
+                if (tk < tile_len) {
+                    p = encoder_fa_fast_exp(score - new_m);
+                }
+                p_sum = p;
+#pragma unroll
+                for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+                    p_sum += __shfl_xor_sync(subgroup_mask, p_sum, offset);
+                }
+                sh_prob[row][tk] = __float2bfloat16_rn(p);
+                if (tk == 0) {
+                    float alpha = (old_l > 0.0f) ? encoder_fa_fast_exp(old_m - new_m) : 0.0f;
+                    sh_m[row] = new_m;
+                    sh_l[row] = old_l * alpha + p_sum;
+                    sh_alpha[row] = alpha;
+                }
             }
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_N_TILE,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   __nv_bfloat16,
-                                   nvcuda::wmma::row_major> p_frag;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_N_TILE,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   __nv_bfloat16,
-                                   nvcuda::wmma::row_major> v_frag;
-            nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_N_TILE,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   float> pv_frag;
-            nvcuda::wmma::load_matrix_sync(pv_frag,
-                                           &sh_acc[row_base][n_col],
-                                           ENCODER_FA_Q32_ACC_STRIDE,
-                                           nvcuda::wmma::mem_row_major);
-            nvcuda::wmma::load_matrix_sync(p_frag, &sh_prob[row_base][0], ENCODER_FA_Q32_TMA_PROB_STRIDE);
-            nvcuda::wmma::load_matrix_sync(v_frag,
-                                           &sh_v_pad_bf16[n_col],
-                                           (ENCODER_FA_HEAD_PAIRS + ENCODER_FA_PIPE_PAD) * 2);
-            nvcuda::wmma::mma_sync(pv_frag, p_frag, v_frag, pv_frag);
-            nvcuda::wmma::store_matrix_sync(&sh_acc[row_base][n_col],
-                                            pv_frag,
-                                            ENCODER_FA_Q32_ACC_STRIDE,
-                                            nvcuda::wmma::mem_row_major);
         }
-        sh_consumer_bar.arrive_and_wait();
-        if (lane == 0) {
-            atomicOr((unsigned int *)&sh_done_mask[stage], 1u << (unsigned int)consumer_warp);
+        __syncthreads();
+
+        if (warp > 0) {
+            if (consumer_warp < ENCODER_FA_Q32_PV_WARPS) {
+                int row_base = (consumer_warp / ENCODER_FA_PV_MMA_N_WARPS) * ENCODER_FA_Q32_ROW_BLOCK;
+                int n_col = (consumer_warp & (ENCODER_FA_PV_MMA_N_WARPS - 1)) * ENCODER_FA_PV_MMA_N_TILE;
+                if (k_start != 0) {
+                    for (int idx = lane; idx < ENCODER_FA_Q32_ROW_BLOCK * ENCODER_FA_PV_MMA_N_TILE; idx += WARP_SIZE) {
+                        int row = row_base + idx / ENCODER_FA_PV_MMA_N_TILE;
+                        int col = n_col + idx % ENCODER_FA_PV_MMA_N_TILE;
+                        sh_acc[row][col] *= sh_alpha[row];
+                    }
+                    __syncwarp();
+                }
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_N_TILE,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       __nv_bfloat16,
+                                       nvcuda::wmma::row_major> p_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_N_TILE,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       __nv_bfloat16,
+                                       nvcuda::wmma::row_major> v_frag;
+                nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                                       ENCODER_FA_Q32_ROW_BLOCK,
+                                       ENCODER_FA_PV_MMA_N_TILE,
+                                       ENCODER_FA_PV_MMA_SCORE_TILE,
+                                       float> pv_frag;
+                nvcuda::wmma::load_matrix_sync(pv_frag,
+                                               &sh_acc[row_base][n_col],
+                                               ENCODER_FA_Q32_ACC_STRIDE,
+                                               nvcuda::wmma::mem_row_major);
+                for (int sub = 0; sub < ENCODER_FA_Q32_TMA_K_TILE; sub += ENCODER_FA_PV_MMA_SCORE_TILE) {
+                    nvcuda::wmma::load_matrix_sync(p_frag, &sh_prob[row_base][sub], ENCODER_FA_Q32_TMA_PROB_STRIDE);
+                    nvcuda::wmma::load_matrix_sync(v_frag,
+                                                   &sh_v[sub][n_col],
+                                                   ENCODER_FA_HEAD_DIM);
+                    nvcuda::wmma::mma_sync(pv_frag, p_frag, v_frag, pv_frag);
+                }
+                nvcuda::wmma::store_matrix_sync(&sh_acc[row_base][n_col],
+                                                pv_frag,
+                                                ENCODER_FA_Q32_ACC_STRIDE,
+                                                nvcuda::wmma::mem_row_major);
+            }
         }
+        __syncthreads();
     }
 
     __syncthreads();
@@ -2625,7 +2578,7 @@ static int encoder_tma_check(CUresult result, const char *expr, const char *file
 static int encoder_tma_encode_map(CUtensorMap *map, const __nv_bfloat16 *ptr, int hidden_dim) {
     cuuint64_t global_dim[2] = {(cuuint64_t)hidden_dim, (cuuint64_t)MAX_SEQ_LEN};
     cuuint64_t global_stride[1] = {(cuuint64_t)hidden_dim * (cuuint64_t)sizeof(__nv_bfloat16)};
-    cuuint32_t box_dim[2] = {(cuuint32_t)ENCODER_FA_HEAD_DIM, (cuuint32_t)ENCODER_FA_PV_MMA_K_TILE};
+    cuuint32_t box_dim[2] = {(cuuint32_t)ENCODER_FA_HEAD_DIM, (cuuint32_t)ENCODER_FA_Q32_TMA_K_TILE};
     cuuint32_t element_stride[2] = {1u, 1u};
 
     return encoder_tma_check(
