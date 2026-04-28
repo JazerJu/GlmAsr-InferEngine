@@ -910,7 +910,8 @@ __global__ void encoder_flash_attention_tile_kernel_mma_score(
 #endif
 }
 
-__global__ void encoder_flash_attention_tile_kernel_pv_mma(
+__global__ __launch_bounds__(ENCODER_FA_THREADS, 5)
+void encoder_flash_attention_tile_kernel_pv_mma(
     const __nv_bfloat16 *q,
     const __nv_bfloat16 *k,
     const __nv_bfloat16 *v,
