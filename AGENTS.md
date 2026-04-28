@@ -202,7 +202,8 @@ Infer-engine/
 | `GLMASR_ENCODER_FA_MMA_SCORE` | `0` | Experimental FA-long variant: Tensor Core MMA score + cp.async K/V staging |
 | `GLMASR_ENCODER_FA_WS_TMA` | `0` | Experimental FA-long variant: warp-specialized producer/consumer pipeline (QK MMA producer + online-softmax/PV consumers) |
 | `GLMASR_ENCODER_FA_PV_MMA` | `0` | Experimental FA-long variant: QK and PV both use Tensor Core WMMA; keeps output as unnormalized online-softmax sum until final divide |
-| `GLMASR_ENCODER_FA_PV_MMA_Q32` | `0` | Experimental FA-long variant: 32-row Q tile, 12-warps/CTA, QK and PV both on Tensor Core WMMA |
+| `GLMASR_ENCODER_FA_PV_MMA_Q32` | `0` | Experimental FA-long variant: 32-row Q tile, 8-warps/CTA, QK and PV both on Tensor Core WMMA |
+| `GLMASR_ENCODER_FA_PV_MMA_Q32_K32` | `0` | Experimental FA-long variant: Q32 PV-MMA with K/V tile=32 and cp.async staging; fastest current FA path on long encoder sequences |
 | `GLMASR_ENCODER_FA_PV_MMA_Q32_TMA` | `0` | Experimental FA-long variant: Q32 PV-MMA plus real TMA K/V producer warp and consumer-only barriers; currently slower than Q32 baseline, kept for TMA-WS profiling |
 | `GLMASR_ENCODER_FA_PV_MMA_2PASS` | `0` | Negative experiment hook: two-pass final-m/l PV-MMA; kept off because it is slower than online PV-MMA |
 | `GLMASR_ENCODER_FA_COMPARE_ONCE` | `0` | One-shot FA vs cuBLAS numerical diff check |
