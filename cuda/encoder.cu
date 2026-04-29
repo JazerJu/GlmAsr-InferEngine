@@ -1790,6 +1790,22 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
     }
     __syncthreads();
 
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                           ENCODER_FA_Q32_ROW_BLOCK,
+                           ENCODER_FA_PV_MMA_SCORE_TILE,
+                           ENCODER_QK_MMA_TILE,
+                           __nv_bfloat16,
+                           nvcuda::wmma::row_major> q_frag[ENCODER_FA_HEAD_DIM / ENCODER_QK_MMA_TILE];
+    if (warp < 2) {
+        int row_base = warp * ENCODER_FA_Q32_ROW_BLOCK;
+#pragma unroll
+        for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+            nvcuda::wmma::load_matrix_sync(q_frag[d / ENCODER_QK_MMA_TILE],
+                                           &sh_q[row_base][d],
+                                           ENCODER_FA_HEAD_DIM);
+        }
+    }
+
     int pv_row_base = (warp / ENCODER_FA_PV_MMA_N_WARPS) * ENCODER_FA_Q32_ROW_BLOCK;
     int pv_n_col = (warp & (ENCODER_FA_PV_MMA_N_WARPS - 1)) * ENCODER_FA_PV_MMA_N_TILE;
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
@@ -1826,12 +1842,6 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
 
         if (warp < 2) {
             int row_base = warp * ENCODER_FA_Q32_ROW_BLOCK;
-            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
-                                   ENCODER_FA_Q32_ROW_BLOCK,
-                                   ENCODER_FA_PV_MMA_SCORE_TILE,
-                                   ENCODER_QK_MMA_TILE,
-                                   __nv_bfloat16,
-                                   nvcuda::wmma::row_major> a_frag;
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
                                    ENCODER_FA_Q32_ROW_BLOCK,
                                    ENCODER_FA_PV_MMA_SCORE_TILE,
@@ -1849,9 +1859,8 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
                 }
                 nvcuda::wmma::fill_fragment(c_frag, 0.0f);
                 for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
-                    nvcuda::wmma::load_matrix_sync(a_frag, &sh_q[row_base][d], ENCODER_FA_HEAD_DIM);
                     nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[sub][d], ENCODER_FA_Q32_K32_K_STRIDE);
-                    nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+                    nvcuda::wmma::mma_sync(c_frag, q_frag[d / ENCODER_QK_MMA_TILE], b_frag, c_frag);
                 }
                 nvcuda::wmma::store_matrix_sync(&sh_scores[row_base][sub],
                                                 c_frag,
