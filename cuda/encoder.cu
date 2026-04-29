@@ -1756,7 +1756,6 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
     __shared__ __align__(16) __nv_bfloat16 sh_q[ENCODER_FA_Q32_TILE][ENCODER_FA_HEAD_DIM];
     __shared__ __align__(16) __nv_bfloat16 sh_k[ENCODER_FA_Q32_K32_K_TILE][ENCODER_FA_Q32_K32_K_STRIDE];
     __shared__ __align__(16) __nv_bfloat162 sh_v[ENCODER_FA_Q32_K32_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_Q32_K32_V_PAD];
-    __shared__ __align__(16) float sh_scores[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_K32_SCORE_STRIDE];
     __shared__ __align__(16) __nv_bfloat16 sh_prob[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_K32_PROB_STRIDE];
     __shared__ float sh_m[ENCODER_FA_Q32_TILE];
     __shared__ float sh_l[ENCODER_FA_Q32_TILE];
@@ -1842,6 +1841,8 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
 
         if (warp < 2) {
             int row_base = warp * ENCODER_FA_Q32_ROW_BLOCK;
+            int lane_group = lane >> 2;
+            unsigned row_group_mask = 0xFu << (lane_group * 4);
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
                                    ENCODER_FA_Q32_ROW_BLOCK,
                                    ENCODER_FA_PV_MMA_SCORE_TILE,
@@ -1852,56 +1853,91 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
                                    ENCODER_FA_Q32_ROW_BLOCK,
                                    ENCODER_FA_PV_MMA_SCORE_TILE,
                                    ENCODER_QK_MMA_TILE,
-                                   float> c_frag;
-            for (int sub = 0; sub < ENCODER_FA_Q32_K32_K_TILE; sub += ENCODER_FA_PV_MMA_SCORE_TILE) {
+                                   float> c_frag[ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE];
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+                nvcuda::wmma::fill_fragment(c_frag[sub_idx], 0.0f);
                 if (sub >= tile_len) {
-                    break;
+                    continue;
                 }
-                nvcuda::wmma::fill_fragment(c_frag, 0.0f);
                 for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
                     nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[sub][d], ENCODER_FA_Q32_K32_K_STRIDE);
-                    nvcuda::wmma::mma_sync(c_frag, q_frag[d / ENCODER_QK_MMA_TILE], b_frag, c_frag);
+                    nvcuda::wmma::mma_sync(c_frag[sub_idx], q_frag[d / ENCODER_QK_MMA_TILE], b_frag, c_frag[sub_idx]);
                 }
-                nvcuda::wmma::store_matrix_sync(&sh_scores[row_base][sub],
-                                                c_frag,
-                                                ENCODER_FA_Q32_K32_SCORE_STRIDE,
-                                                nvcuda::wmma::mem_row_major);
             }
-        }
-        __syncthreads();
 
-        for (int score_idx = threadIdx.x;
-             score_idx < ENCODER_FA_Q32_TILE * ENCODER_FA_Q32_K32_K_TILE;
-             score_idx += blockDim.x) {
-            int row = score_idx / ENCODER_FA_Q32_K32_K_TILE;
-            int tk = score_idx & (ENCODER_FA_Q32_K32_K_TILE - 1);
-            unsigned subgroup_mask = 0xffffffffu;
-            float old_m = sh_m[row];
-            float old_l = sh_l[row];
-            float score = (tk < tile_len) ? sh_scores[row][tk] : -INFINITY;
-            float row_max = score;
-            float p = 0.0f;
-            float p_sum;
+            float row_max_low = -INFINITY;
+            float row_max_high = -INFINITY;
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float score = (tk < tile_len) ? c_frag[sub_idx].x[frag_idx] : -INFINITY;
+                    if (local_row < 8) {
+                        row_max_low = fmaxf(row_max_low, score);
+                    } else {
+                        row_max_high = fmaxf(row_max_high, score);
+                    }
+                }
+            }
 
 #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                row_max = fmaxf(row_max, __shfl_xor_sync(subgroup_mask, row_max, offset));
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                row_max_low = fmaxf(row_max_low, __shfl_xor_sync(row_group_mask, row_max_low, offset));
+                row_max_high = fmaxf(row_max_high, __shfl_xor_sync(row_group_mask, row_max_high, offset));
             }
-            float new_m = fmaxf(old_m, row_max);
-            if (tk < tile_len) {
-                p = encoder_fa_fast_exp(score - new_m);
-            }
-            p_sum = p;
+
+            float old_m_low = sh_m[row_base + lane_group];
+            float old_l_low = sh_l[row_base + lane_group];
+            float old_m_high = sh_m[row_base + lane_group + 8];
+            float old_l_high = sh_l[row_base + lane_group + 8];
+            float new_m_low = fmaxf(old_m_low, row_max_low);
+            float new_m_high = fmaxf(old_m_high, row_max_high);
+            float p_sum_low = 0.0f;
+            float p_sum_high = 0.0f;
+
 #pragma unroll
-            for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-                p_sum += __shfl_xor_sync(subgroup_mask, p_sum, offset);
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float p = 0.0f;
+                    if (tk < tile_len) {
+                        float new_m = (local_row < 8) ? new_m_low : new_m_high;
+                        p = encoder_fa_fast_exp(c_frag[sub_idx].x[frag_idx] - new_m);
+                    }
+                    sh_prob[row_base + local_row][tk] = __float2bfloat16_rn(p);
+                    if (local_row < 8) {
+                        p_sum_low += p;
+                    } else {
+                        p_sum_high += p;
+                    }
+                }
             }
-            sh_prob[row][tk] = __float2bfloat16_rn(p);
-            if (tk == 0) {
-                float alpha = (old_l > 0.0f) ? encoder_fa_fast_exp(old_m - new_m) : 0.0f;
-                sh_m[row] = new_m;
-                sh_l[row] = old_l * alpha + p_sum;
-                sh_alpha[row] = alpha;
+
+#pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                p_sum_low += __shfl_xor_sync(row_group_mask, p_sum_low, offset);
+                p_sum_high += __shfl_xor_sync(row_group_mask, p_sum_high, offset);
+            }
+
+            if ((lane & 3) == 0) {
+                float alpha_low = (old_l_low > 0.0f) ? encoder_fa_fast_exp(old_m_low - new_m_low) : 0.0f;
+                float alpha_high = (old_l_high > 0.0f) ? encoder_fa_fast_exp(old_m_high - new_m_high) : 0.0f;
+                sh_m[row_base + lane_group] = new_m_low;
+                sh_l[row_base + lane_group] = old_l_low * alpha_low + p_sum_low;
+                sh_alpha[row_base + lane_group] = alpha_low;
+                sh_m[row_base + lane_group + 8] = new_m_high;
+                sh_l[row_base + lane_group + 8] = old_l_high * alpha_high + p_sum_high;
+                sh_alpha[row_base + lane_group + 8] = alpha_high;
             }
         }
         __syncthreads();
