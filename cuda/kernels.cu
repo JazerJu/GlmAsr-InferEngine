@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cufft.h>
 #include <cub/cub.cuh>
 #include <math.h>
@@ -30,6 +31,10 @@ extern "C" {
             exit(1); \
         } \
     } while(0)
+
+static cublasLtHandle_t g_bf16_lt_handle = NULL;
+static void *g_bf16_lt_workspace = NULL;
+static size_t g_bf16_lt_workspace_size = 32 * 1024 * 1024;
 
 static int env_int_bounded(const char *name, int default_value, int min_value, int max_value) {
     const char *env = getenv(name);
@@ -59,6 +64,32 @@ static cublasGemmAlgo_t bf16_linear_gemm_algo(void) {
         cached = env_int_bounded("GLMASR_BF16_LINEAR_TENSOR_OP", 0, 0, 1);
     }
     return cached ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+}
+
+static int bf16_linear_lt_bias_enabled(void) {
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = env_int_bounded("GLMASR_BF16_LINEAR_LT_BIAS", 1, 0, 1);
+    }
+    return cached;
+}
+
+static int ensure_bf16_lt_resources(void) {
+    cudaError_t err;
+
+    if (g_bf16_lt_handle == NULL) {
+        if (cublasLtCreate(&g_bf16_lt_handle) != CUBLAS_STATUS_SUCCESS) {
+            return 0;
+        }
+    }
+    if (g_bf16_lt_workspace == NULL) {
+        err = cudaMalloc(&g_bf16_lt_workspace, g_bf16_lt_workspace_size);
+        if (err != cudaSuccess) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 // FP4 E2M1 lookup table: 16 values
@@ -652,6 +683,101 @@ __global__ void add_bias_gelu_kernel(__nv_bfloat16 *out, const __nv_bfloat16 *bi
     out[idx] = __float2bfloat16(gelu);
 }
 
+static int bf16_linear_lt_bias(cublasHandle_t handle,
+                               __nv_bfloat16 *out,
+                               const __nv_bfloat16 *x,
+                               const __nv_bfloat16 *w,
+                               const __nv_bfloat16 *bias,
+                               int M, int N, int K) {
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cublasLtMatmulDesc_t matmul_desc = NULL;
+    cublasLtMatrixLayout_t layout_a = NULL;
+    cublasLtMatrixLayout_t layout_b = NULL;
+    cublasLtMatrixLayout_t layout_c = NULL;
+    cublasLtMatrixLayout_t layout_d = NULL;
+    cublasLtMatmulPreference_t preference = NULL;
+    cublasLtMatmulHeuristicResult_t heuristic;
+    cublasStatus_t status;
+    cublasOperation_t op_a = CUBLAS_OP_T;
+    cublasOperation_t op_b = CUBLAS_OP_N;
+    cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    cudaDataType_t bias_type = CUDA_R_16BF;
+    int returned = 0;
+    int ok = 0;
+    cudaStream_t stream = NULL;
+
+    if (bias == NULL || M <= 0 || N <= 0 || K <= 0) {
+        return 0;
+    }
+    if (!ensure_bf16_lt_resources()) {
+        return 0;
+    }
+    if (cublasGetStream(handle, &stream) != CUBLAS_STATUS_SUCCESS) {
+        stream = NULL;
+    }
+
+    status = cublasLtMatmulDescCreate(&matmul_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulDescSetAttribute(matmul_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+
+    status = cublasLtMatrixLayoutCreate(&layout_a, CUDA_R_16BF, K, N, K);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatrixLayoutCreate(&layout_b, CUDA_R_16BF, K, M, K);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatrixLayoutCreate(&layout_c, CUDA_R_16BF, N, M, N);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatrixLayoutCreate(&layout_d, CUDA_R_16BF, N, M, N);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+
+    status = cublasLtMatmulPreferenceCreate(&preference);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    status = cublasLtMatmulPreferenceSetAttribute(preference,
+                                                  CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &g_bf16_lt_workspace_size,
+                                                  sizeof(g_bf16_lt_workspace_size));
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+
+    status = cublasLtMatmulAlgoGetHeuristic(g_bf16_lt_handle, matmul_desc,
+                                            layout_a, layout_b, layout_c, layout_d,
+                                            preference, 1, &heuristic, &returned);
+    if (status != CUBLAS_STATUS_SUCCESS || returned == 0 || heuristic.state != CUBLAS_STATUS_SUCCESS) {
+        goto cleanup;
+    }
+
+    status = cublasLtMatmul(g_bf16_lt_handle, matmul_desc,
+                            &alpha,
+                            w, layout_a,
+                            x, layout_b,
+                            &beta,
+                            out, layout_c,
+                            out, layout_d,
+                            &heuristic.algo,
+                            g_bf16_lt_workspace,
+                            g_bf16_lt_workspace_size,
+                            stream);
+    if (status != CUBLAS_STATUS_SUCCESS) goto cleanup;
+    ok = 1;
+
+cleanup:
+    if (preference != NULL) cublasLtMatmulPreferenceDestroy(preference);
+    if (layout_d != NULL) cublasLtMatrixLayoutDestroy(layout_d);
+    if (layout_c != NULL) cublasLtMatrixLayoutDestroy(layout_c);
+    if (layout_b != NULL) cublasLtMatrixLayoutDestroy(layout_b);
+    if (layout_a != NULL) cublasLtMatrixLayoutDestroy(layout_a);
+    if (matmul_desc != NULL) cublasLtMatmulDescDestroy(matmul_desc);
+    return ok;
+}
+
 void bf16_linear(cublasHandle_t handle,
                  __nv_bfloat16 *out,
                  const __nv_bfloat16 *x, const __nv_bfloat16 *w,
@@ -664,6 +790,11 @@ void bf16_linear(cublasHandle_t handle,
     // Y[M,N] = X[M,K] @ W[N,K]^T -> col-major: C[N,M] = B[K,M] @ A[N,K]^T
     // In row-major: C^T = (A[K,N])^T @ (B[K,M])^T = A[N,K] @ B[K,M]
     // So we call: cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, ...)
+
+    if (bias != NULL && bf16_linear_lt_bias_enabled() &&
+        bf16_linear_lt_bias(handle, out, x, w, bias, M, N, K)) {
+        return;
+    }
     
     cublasStatus_t status = cublasGemmEx(
         handle,
