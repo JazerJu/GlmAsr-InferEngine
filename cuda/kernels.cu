@@ -31,6 +31,36 @@ extern "C" {
         } \
     } while(0)
 
+static int env_int_bounded(const char *name, int default_value, int min_value, int max_value) {
+    const char *env = getenv(name);
+    char *endptr = NULL;
+    long parsed;
+
+    if (env == NULL || env[0] == '\0') {
+        return default_value;
+    }
+    parsed = strtol(env, &endptr, 10);
+    if (endptr == env) {
+        return default_value;
+    }
+    if (parsed < min_value) {
+        return min_value;
+    }
+    if (parsed > max_value) {
+        return max_value;
+    }
+    return (int)parsed;
+}
+
+static cublasGemmAlgo_t bf16_linear_gemm_algo(void) {
+    static int cached = -1;
+
+    if (cached < 0) {
+        cached = env_int_bounded("GLMASR_BF16_LINEAR_TENSOR_OP", 0, 0, 1);
+    }
+    return cached ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+}
+
 // FP4 E2M1 lookup table: 16 values
 __constant__ float fp4_lut[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -527,6 +557,40 @@ void residual_add(__nv_bfloat16 *out, const __nv_bfloat16 *a,
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void residual_add_bias_kernel(
+    __nv_bfloat16 *out,
+    const __nv_bfloat16 *a,
+    const __nv_bfloat16 *b,
+    const __nv_bfloat16 *bias,
+    int M, int N
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = M * N;
+    if (idx >= total) return;
+
+    int col = idx % N;
+    float av = __bfloat162float(a[idx]);
+    float bv = __bfloat162float(b[idx]);
+    if (bias != NULL) {
+        av += __bfloat162float(bias[col]);
+    }
+    av = __bfloat162float(__float2bfloat16(av));
+    out[idx] = __float2bfloat16(av + bv);
+}
+
+void residual_add_bias(__nv_bfloat16 *out,
+                       const __nv_bfloat16 *a,
+                       const __nv_bfloat16 *b,
+                       const __nv_bfloat16 *bias,
+                       int M, int N) {
+    int blockSize = 256;
+    int total = M * N;
+    int gridSize = (total + blockSize - 1) / blockSize;
+
+    residual_add_bias_kernel<<<gridSize, blockSize>>>(out, a, b, bias, M, N);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 /* ============================================================================
  * Concat 4 frames: [seq, dim] → [seq/4, dim*4]
  * Concatenate 4 consecutive frames into one
@@ -612,7 +676,7 @@ void bf16_linear(cublasHandle_t handle,
         &beta,
         out, CUDA_R_16BF, N,   // Y[M,N] in bf16
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT
+        bf16_linear_gemm_algo()
     );
     
     if (status != CUBLAS_STATUS_SUCCESS) {
@@ -653,7 +717,7 @@ void bf16_linear_gelu(cublasHandle_t handle,
         &beta,
         out, CUDA_R_16BF, N,
         CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT
+        bf16_linear_gemm_algo()
     );
 
     if (status != CUBLAS_STATUS_SUCCESS) {

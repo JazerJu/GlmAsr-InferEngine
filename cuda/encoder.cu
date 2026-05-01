@@ -31,7 +31,6 @@ static __nv_bfloat16 *d_qk_buf = NULL;
 static __nv_bfloat16 *d_attn_buf = NULL;
 static __nv_bfloat16 *d_attn_out = NULL;
 static __nv_bfloat16 *d_hidden_buf = NULL;
-static __nv_bfloat16 *d_residual = NULL;
 static CUtensorMap *d_encoder_tma_k_map = NULL;
 static CUtensorMap *d_encoder_tma_v_map = NULL;
 static float *d_softmax_max = NULL;
@@ -45,7 +44,6 @@ static size_t encoder_qkv_bytes = 0;
 static size_t encoder_attn_matrix_bytes = 0;
 static size_t encoder_attn_out_bytes = 0;
 static size_t encoder_hidden_ffn_bytes = 0;
-static size_t encoder_residual_bytes = 0;
 static size_t encoder_softmax_bytes = 0;
 static const void *encoder_tma_cached_k = NULL;
 static const void *encoder_tma_cached_v = NULL;
@@ -1785,7 +1783,6 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
     if (threadIdx.x < ENCODER_FA_Q32_TILE) {
         sh_m[threadIdx.x] = -INFINITY;
         sh_l[threadIdx.x] = 0.0f;
-        sh_alpha[threadIdx.x] = 0.0f;
     }
     __syncthreads();
 
@@ -1930,8 +1927,8 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
             }
 
             if ((lane & 3) == 0) {
-                float alpha_low = (old_l_low > 0.0f) ? encoder_fa_fast_exp(old_m_low - new_m_low) : 0.0f;
-                float alpha_high = (old_l_high > 0.0f) ? encoder_fa_fast_exp(old_m_high - new_m_high) : 0.0f;
+                float alpha_low = encoder_fa_fast_exp(old_m_low - new_m_low);
+                float alpha_high = encoder_fa_fast_exp(old_m_high - new_m_high);
                 sh_m[row_base + lane_group] = new_m_low;
                 sh_l[row_base + lane_group] = old_l_low * alpha_low + p_sum_low;
                 sh_alpha[row_base + lane_group] = alpha_low;
@@ -1949,7 +1946,6 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
                     int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
                     pv_frag.x[frag_idx] *= sh_alpha[pv_row_base + local_row];
                 }
-                __syncwarp();
             }
             nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
                                    ENCODER_FA_Q32_ROW_BLOCK,
@@ -2923,7 +2919,6 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     size_t attn_matrix_bytes;
     size_t attn_out_bytes;
     size_t hidden_ffn_bytes;
-    size_t residual_bytes;
     size_t softmax_bytes;
 
     if (buffers_allocated &&
@@ -2947,13 +2942,11 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     attn_matrix_bytes = (size_t)enc_heads * attn_seq_capacity * attn_seq_capacity * sizeof(__nv_bfloat16);
     attn_out_bytes = (size_t)row_capacity * enc_hidden * sizeof(__nv_bfloat16);
     hidden_ffn_bytes = (size_t)row_capacity * enc_ffn * sizeof(__nv_bfloat16);
-    residual_bytes = (size_t)row_capacity * enc_hidden * sizeof(__nv_bfloat16);
     softmax_bytes = (size_t)attn_seq_capacity * enc_heads * sizeof(float);
     encoder_qkv_bytes = qkv_bytes;
     encoder_attn_matrix_bytes = attn_matrix_bytes;
     encoder_attn_out_bytes = attn_out_bytes;
     encoder_hidden_ffn_bytes = hidden_ffn_bytes;
-    encoder_residual_bytes = residual_bytes;
     encoder_softmax_bytes = softmax_bytes;
     encoder_row_capacity = row_capacity;
     encoder_attn_seq_capacity = attn_seq_capacity;
@@ -2981,8 +2974,6 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     // Hidden and residual buffers: [seq, hidden]
     CUDA_CHECK(cudaMalloc(&d_hidden_buf, hidden_ffn_bytes));
     encoder_note_alloc(hidden_ffn_bytes);
-    CUDA_CHECK(cudaMalloc(&d_residual, residual_bytes));
-    encoder_note_alloc(residual_bytes);
 
     // Softmax temp buffers
     CUDA_CHECK(cudaMalloc(&d_softmax_max, softmax_bytes));
@@ -3011,8 +3002,6 @@ static void free_encoder_buffers(void) {
     encoder_note_free(encoder_attn_out_bytes);
     cudaFree(d_hidden_buf);
     encoder_note_free(encoder_hidden_ffn_bytes);
-    cudaFree(d_residual);
-    encoder_note_free(encoder_residual_bytes);
     cudaFree(d_softmax_max);
     encoder_note_free(encoder_softmax_bytes);
     cudaFree(d_softmax_sum);
@@ -3026,14 +3015,12 @@ static void free_encoder_buffers(void) {
     d_attn_buf = NULL;
     d_attn_out = NULL;
     d_hidden_buf = NULL;
-    d_residual = NULL;
     d_softmax_max = NULL;
     d_softmax_sum = NULL;
     encoder_qkv_bytes = 0;
     encoder_attn_matrix_bytes = 0;
     encoder_attn_out_bytes = 0;
     encoder_hidden_ffn_bytes = 0;
-    encoder_residual_bytes = 0;
     encoder_softmax_bytes = 0;
     encoder_row_capacity = 0;
     encoder_attn_seq_capacity = 0;
@@ -3763,16 +3750,12 @@ static void encoder_forward_internal(
     allocate_encoder_buffers(total_rows, max_seq_len);
 
     for (int layer = 0; layer < num_layers; layer++) {
-        int n = total_rows * hidden_dim;
-
-        cudaMemcpy(d_residual, layer_out, (size_t) n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
-
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.input_layernorm.weight", layer);
         const Tensor *ln_w = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.input_layernorm.bias", layer);
         const Tensor *ln_b = ws_get_const(ws, name_buf);
         CHECK(ln_w != NULL, "Weight not found: input_layernorm.weight layer %d", layer);
-        layernorm(layer_out, layer_out,
+        layernorm(d_attn_out, layer_out,
                   (__nv_bfloat16 *)ln_w->data,
                   ln_b ? (__nv_bfloat16 *)ln_b->data : NULL,
                   1e-5, total_rows, hidden_dim);
@@ -3781,19 +3764,19 @@ static void encoder_forward_internal(
         const Tensor *qw = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.q_proj.bias", layer);
         const Tensor *qb = ws_get_const(ws, name_buf);
-        bf16_linear(handle, d_q_buf, layer_out, (__nv_bfloat16 *)qw->data,
+        bf16_linear(handle, d_q_buf, d_attn_out, (__nv_bfloat16 *)qw->data,
                     qb ? (__nv_bfloat16 *)qb->data : NULL, total_rows, hidden_dim, hidden_dim);
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.k_proj.weight", layer);
         const Tensor *kw = ws_get_const(ws, name_buf);
-        bf16_linear(handle, d_k_buf, layer_out, (__nv_bfloat16 *)kw->data,
+        bf16_linear(handle, d_k_buf, d_attn_out, (__nv_bfloat16 *)kw->data,
                     NULL, total_rows, hidden_dim, hidden_dim);
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.v_proj.weight", layer);
         const Tensor *vw = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.v_proj.bias", layer);
         const Tensor *vb = ws_get_const(ws, name_buf);
-        bf16_linear(handle, d_v_buf, layer_out, (__nv_bfloat16 *)vw->data,
+        bf16_linear(handle, d_v_buf, d_attn_out, (__nv_bfloat16 *)vw->data,
                     vb ? (__nv_bfloat16 *)vb->data : NULL, total_rows, hidden_dim, hidden_dim);
 
         for (int seq_idx = 0; seq_idx < num_seqs; seq_idx++) {
@@ -3812,18 +3795,18 @@ static void encoder_forward_internal(
         const Tensor *ow = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.o_proj.bias", layer);
         const Tensor *ob = ws_get_const(ws, name_buf);
-        bf16_linear(handle, layer_out, d_attn_out, (__nv_bfloat16 *)ow->data,
-                    ob ? (__nv_bfloat16 *)ob->data : NULL, total_rows, hidden_dim, hidden_dim);
+        bf16_linear(handle, d_q_buf, d_attn_out, (__nv_bfloat16 *)ow->data,
+                    NULL, total_rows, hidden_dim, hidden_dim);
 
-        residual_add(layer_out, layer_out, d_residual, n);
-
-        cudaMemcpy(d_residual, layer_out, (size_t) n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice);
+        residual_add_bias(layer_out, d_q_buf, layer_out,
+                          ob ? (__nv_bfloat16 *)ob->data : NULL,
+                          total_rows, hidden_dim);
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.post_attention_layernorm.weight", layer);
         const Tensor *pln_w = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.post_attention_layernorm.bias", layer);
         const Tensor *pln_b = ws_get_const(ws, name_buf);
-        layernorm(layer_out, layer_out,
+        layernorm(d_attn_out, layer_out,
                   (__nv_bfloat16 *)pln_w->data,
                   pln_b ? (__nv_bfloat16 *)pln_b->data : NULL,
                   1e-5, total_rows, hidden_dim);
@@ -3832,17 +3815,19 @@ static void encoder_forward_internal(
         const Tensor *fc1w = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.mlp.fc1.bias", layer);
         const Tensor *fc1b = ws_get_const(ws, name_buf);
-        bf16_linear_gelu(handle, d_hidden_buf, layer_out, (__nv_bfloat16 *)fc1w->data,
+        bf16_linear_gelu(handle, d_hidden_buf, d_attn_out, (__nv_bfloat16 *)fc1w->data,
                          fc1b ? (__nv_bfloat16 *)fc1b->data : NULL, total_rows, ffn_dim, hidden_dim);
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.mlp.fc2.weight", layer);
         const Tensor *fc2w = ws_get_const(ws, name_buf);
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.mlp.fc2.bias", layer);
         const Tensor *fc2b = ws_get_const(ws, name_buf);
-        bf16_linear(handle, layer_out, d_hidden_buf, (__nv_bfloat16 *)fc2w->data,
-                    fc2b ? (__nv_bfloat16 *)fc2b->data : NULL, total_rows, hidden_dim, ffn_dim);
+        bf16_linear(handle, d_q_buf, d_hidden_buf, (__nv_bfloat16 *)fc2w->data,
+                    NULL, total_rows, hidden_dim, ffn_dim);
 
-        residual_add(layer_out, layer_out, d_residual, n);
+        residual_add_bias(layer_out, d_q_buf, layer_out,
+                          fc2b ? (__nv_bfloat16 *)fc2b->data : NULL,
+                          total_rows, hidden_dim);
     }
 
     {

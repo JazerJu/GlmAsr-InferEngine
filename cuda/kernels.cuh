@@ -49,6 +49,11 @@ void embedding_lookup(__nv_bfloat16 *out, const __nv_bfloat16 *table,
 
 void residual_add(__nv_bfloat16 *out, const __nv_bfloat16 *a,
                   const __nv_bfloat16 *b, int n);
+void residual_add_bias(__nv_bfloat16 *out,
+                       const __nv_bfloat16 *a,
+                       const __nv_bfloat16 *b,
+                       const __nv_bfloat16 *bias,
+                       int M, int N);
 
 void concat_4frames(__nv_bfloat16 *out, const __nv_bfloat16 *in,
                     int seq_len, int dim);

@@ -44,6 +44,11 @@ extern void embedding_lookup(uint16_t *out, const uint16_t *table,
 
 extern void residual_add(uint16_t *out, const uint16_t *a,
                          const uint16_t *b, int n);
+extern void residual_add_bias(uint16_t *out,
+                              const uint16_t *a,
+                              const uint16_t *b,
+                              const uint16_t *bias,
+                              int M, int N);
 
 extern void concat_4frames(uint16_t *out, const uint16_t *in,
                            int seq_len, int dim);
