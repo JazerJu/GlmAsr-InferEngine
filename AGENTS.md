@@ -175,7 +175,7 @@ Infer-engine/
   - Letting batched prefill `down_proj` read fused packed buffers directly via strided input
     - roughly `301.5x -> 299.8x` (regression)
 - Medium-granularity projection/dataflow rewrites that were tried and then reverted:
-  - `QKV` triple same-input projection fusion
+  - `QKV` triple same-input projection fusion that writes a packed buffer and then splits it back to Q/K/V
     - roughly `300.1x -> 296.4x` (clear regression)
   - Async stream overlap for paged-KV cache writes
     - roughly `295.4x -> 232.5x`, and output stability also worsened
@@ -195,6 +195,7 @@ Infer-engine/
 | `GLMASR_NVFP4_COMPARE_ONCE` | disabled | Compare CUTLASS vs fallback output once, log diffs |
 | `GLMASR_BF16_LINEAR_LT_BIAS` | `1` | Use cuBLASLt bias epilogue for `bf16_linear(..., bias)`; set `0` to fall back to cuBLAS GEMM plus separate bias kernel |
 | `GLMASR_BF16_LINEAR_TENSOR_OP` | `0` | Diagnostic: force `CUBLAS_GEMM_DEFAULT_TENSOR_OP` for bf16 cuBLAS GEMMs; A/B showed no measurable gain over default |
+| `GLMASR_ENCODER_QKV_FUSED` | `0` | Experimental encoder path: fuse Q/K/V projection into one packed `[rows, 3H]` GEMM and let Q32_K32 FA read packed Q/K/V directly via row stride; avoids the reverted split-back variant |
 | `GLMASR_ENCODER_FA_ENABLE` | `1` | Master switch for encoder FA path |
 | `GLMASR_ENCODER_FA_FORCE_FALLBACK` | `0` | Force encoder attention to use cuBLAS fallback |
 | `GLMASR_ENCODER_FA_MIN_SEQ` | `1500` | Legacy FA min-seq gate; used as medium gate default |
