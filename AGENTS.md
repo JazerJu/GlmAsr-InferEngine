@@ -195,7 +195,7 @@ Infer-engine/
 | `GLMASR_NVFP4_COMPARE_ONCE` | disabled | Compare CUTLASS vs fallback output once, log diffs |
 | `GLMASR_BF16_LINEAR_LT_BIAS` | `1` | Use cuBLASLt bias epilogue for `bf16_linear(..., bias)`; set `0` to fall back to cuBLAS GEMM plus separate bias kernel |
 | `GLMASR_BF16_LINEAR_TENSOR_OP` | `0` | Diagnostic: force `CUBLAS_GEMM_DEFAULT_TENSOR_OP` for bf16 cuBLAS GEMMs; A/B showed no measurable gain over default |
-| `GLMASR_ENCODER_QKV_FUSED` | `0` | Experimental encoder path: fuse Q/K/V projection into one packed `[rows, 3H]` GEMM and let Q32_K32 FA read packed Q/K/V directly via row stride; avoids the reverted split-back variant |
+| `GLMASR_ENCODER_QKV_FUSED` | `1` | Encoder Q32_K32 path: fuse Q/K/V projection into one packed `[rows, 3H]` GEMM, apply batched packed RoPE once per layer, and let FA read packed Q/K/V directly via row stride; set `0` to fall back to separate Q/K/V projections |
 | `GLMASR_ENCODER_FA_ENABLE` | `1` | Master switch for encoder FA path |
 | `GLMASR_ENCODER_FA_FORCE_FALLBACK` | `0` | Force encoder attention to use cuBLAS fallback |
 | `GLMASR_ENCODER_FA_MIN_SEQ` | `1500` | Legacy FA min-seq gate; used as medium gate default |

@@ -32,6 +32,9 @@ static __nv_bfloat16 *d_qk_buf = NULL;
 static __nv_bfloat16 *d_attn_buf = NULL;
 static __nv_bfloat16 *d_attn_out = NULL;
 static __nv_bfloat16 *d_hidden_buf = NULL;
+static int *d_encoder_seq_lens = NULL;
+static int *d_encoder_seq_offsets = NULL;
+static int *d_encoder_row_pos = NULL;
 static CUtensorMap *d_encoder_tma_k_map = NULL;
 static CUtensorMap *d_encoder_tma_v_map = NULL;
 static float *d_softmax_max = NULL;
@@ -47,6 +50,8 @@ static size_t encoder_attn_matrix_bytes = 0;
 static size_t encoder_attn_out_bytes = 0;
 static size_t encoder_hidden_ffn_bytes = 0;
 static size_t encoder_softmax_bytes = 0;
+static size_t encoder_seq_meta_bytes = 0;
+static size_t encoder_row_pos_bytes = 0;
 static const void *encoder_tma_cached_k = NULL;
 static const void *encoder_tma_cached_v = NULL;
 static int encoder_tma_cached_seq_len = 0;
@@ -298,7 +303,7 @@ static int encoder_fa_pv_mma_q32_tma_enabled(void) {
 static int encoder_qkv_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
-        cached = encoder_env_int_bounded("GLMASR_ENCODER_QKV_FUSED", 0, 0, 1);
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_QKV_FUSED", 1, 0, 1);
     }
     return cached;
 }
@@ -2953,6 +2958,8 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     size_t attn_out_bytes;
     size_t hidden_ffn_bytes;
     size_t softmax_bytes;
+    size_t seq_meta_bytes;
+    size_t row_pos_bytes;
 
     if (buffers_allocated &&
         encoder_row_capacity >= row_capacity &&
@@ -2979,12 +2986,16 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     attn_out_bytes = (size_t)row_capacity * enc_hidden * sizeof(__nv_bfloat16);
     hidden_ffn_bytes = (size_t)row_capacity * enc_ffn * sizeof(__nv_bfloat16);
     softmax_bytes = (size_t)attn_seq_capacity * enc_heads * sizeof(float);
+    seq_meta_bytes = (size_t)row_capacity * sizeof(int);
+    row_pos_bytes = (size_t)row_capacity * sizeof(int);
     encoder_qkv_bytes = qkv_bytes;
     encoder_qkv_fused_out_bytes = qkv_fused_out_bytes;
     encoder_attn_matrix_bytes = attn_matrix_bytes;
     encoder_attn_out_bytes = attn_out_bytes;
     encoder_hidden_ffn_bytes = hidden_ffn_bytes;
     encoder_softmax_bytes = softmax_bytes;
+    encoder_seq_meta_bytes = seq_meta_bytes;
+    encoder_row_pos_bytes = row_pos_bytes;
     encoder_row_capacity = row_capacity;
     encoder_attn_seq_capacity = attn_seq_capacity;
 
@@ -3015,6 +3026,13 @@ static void allocate_encoder_buffers(int row_capacity, int attn_seq_capacity) {
     // Hidden and residual buffers: [seq, hidden]
     CUDA_CHECK(cudaMalloc(&d_hidden_buf, hidden_ffn_bytes));
     encoder_note_alloc(hidden_ffn_bytes);
+
+    CUDA_CHECK(cudaMalloc(&d_encoder_seq_lens, seq_meta_bytes));
+    encoder_note_alloc(seq_meta_bytes);
+    CUDA_CHECK(cudaMalloc(&d_encoder_seq_offsets, seq_meta_bytes));
+    encoder_note_alloc(seq_meta_bytes);
+    CUDA_CHECK(cudaMalloc(&d_encoder_row_pos, row_pos_bytes));
+    encoder_note_alloc(row_pos_bytes);
 
     // Softmax temp buffers
     CUDA_CHECK(cudaMalloc(&d_softmax_max, softmax_bytes));
@@ -3047,6 +3065,12 @@ static void free_encoder_buffers(void) {
     encoder_note_free(encoder_attn_out_bytes);
     cudaFree(d_hidden_buf);
     encoder_note_free(encoder_hidden_ffn_bytes);
+    cudaFree(d_encoder_seq_lens);
+    encoder_note_free(encoder_seq_meta_bytes);
+    cudaFree(d_encoder_seq_offsets);
+    encoder_note_free(encoder_seq_meta_bytes);
+    cudaFree(d_encoder_row_pos);
+    encoder_note_free(encoder_row_pos_bytes);
     cudaFree(d_softmax_max);
     encoder_note_free(encoder_softmax_bytes);
     cudaFree(d_softmax_sum);
@@ -3061,6 +3085,9 @@ static void free_encoder_buffers(void) {
     d_attn_buf = NULL;
     d_attn_out = NULL;
     d_hidden_buf = NULL;
+    d_encoder_seq_lens = NULL;
+    d_encoder_seq_offsets = NULL;
+    d_encoder_row_pos = NULL;
     d_softmax_max = NULL;
     d_softmax_sum = NULL;
     encoder_qkv_bytes = 0;
@@ -3069,6 +3096,8 @@ static void free_encoder_buffers(void) {
     encoder_attn_out_bytes = 0;
     encoder_hidden_ffn_bytes = 0;
     encoder_softmax_bytes = 0;
+    encoder_seq_meta_bytes = 0;
+    encoder_row_pos_bytes = 0;
     encoder_row_capacity = 0;
     encoder_attn_seq_capacity = 0;
     encoder_tma_cached_k = NULL;
@@ -3632,6 +3661,108 @@ static void encoder_rope_maybe_strided(__nv_bfloat16 *q,
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void encoder_fill_row_positions_kernel(const int *seq_lens,
+                                                  const int *seq_offsets,
+                                                  int *row_pos,
+                                                  int num_seqs) {
+    int seq_idx = blockIdx.x;
+    int lane_idx = threadIdx.x;
+    if (seq_idx >= num_seqs) {
+        return;
+    }
+
+    int seq_len = seq_lens[seq_idx];
+    int seq_offset = seq_offsets[seq_idx];
+    for (int i = lane_idx; i < seq_len; i += blockDim.x) {
+        row_pos[seq_offset + i] = i;
+    }
+}
+
+static void encoder_prepare_row_positions(const int *seq_lens,
+                                          const int *seq_offsets,
+                                          int total_rows,
+                                          int num_seqs) {
+    if (num_seqs <= 0 || total_rows <= 0) {
+        return;
+    }
+
+    CUDA_CHECK(cudaMemcpy(d_encoder_seq_lens, seq_lens,
+                          (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_encoder_seq_offsets, seq_offsets,
+                          (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
+    encoder_fill_row_positions_kernel<<<num_seqs, 256>>>(d_encoder_seq_lens,
+                                                         d_encoder_seq_offsets,
+                                                         d_encoder_row_pos,
+                                                         num_seqs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void encoder_rope_batched_strided_kernel(__nv_bfloat16 *q,
+                                                    __nv_bfloat16 *k,
+                                                    const int *row_pos,
+                                                    int total_rows,
+                                                    int num_heads,
+                                                    int head_dim,
+                                                    int q_stride,
+                                                    int k_stride,
+                                                    float partial_factor) {
+    int head_idx = blockIdx.x;
+    int row_idx = blockIdx.y;
+    int dim_idx = threadIdx.x;
+
+    if (head_idx >= num_heads || row_idx >= total_rows || dim_idx >= head_dim) {
+        return;
+    }
+
+    int rot_dim = (int)(head_dim * partial_factor);
+    int half = rot_dim / 2;
+    if (dim_idx >= half) {
+        return;
+    }
+
+    float inv_freq = (dim_idx & 1) ?
+        k_encoder_rope_inv_freq_odd[dim_idx >> 1] :
+        k_encoder_rope_inv_freq_even[dim_idx >> 1];
+    float theta = row_pos[row_idx] * inv_freq;
+    float cos_v = cosf(theta);
+    float sin_v = sinf(theta);
+
+    if (q != NULL) {
+        __nv_bfloat16 *q_head = q + (size_t)row_idx * q_stride + head_idx * head_dim;
+        float q0 = __bfloat162float(q_head[dim_idx]);
+        float q1 = __bfloat162float(q_head[dim_idx + half]);
+        q_head[dim_idx] = __float2bfloat16(q0 * cos_v - q1 * sin_v);
+        q_head[dim_idx + half] = __float2bfloat16(q1 * cos_v + q0 * sin_v);
+    }
+
+    if (k != NULL) {
+        __nv_bfloat16 *k_head = k + (size_t)row_idx * k_stride + head_idx * head_dim;
+        float k0 = __bfloat162float(k_head[dim_idx]);
+        float k1 = __bfloat162float(k_head[dim_idx + half]);
+        k_head[dim_idx] = __float2bfloat16(k0 * cos_v - k1 * sin_v);
+        k_head[dim_idx + half] = __float2bfloat16(k1 * cos_v + k0 * sin_v);
+    }
+}
+
+static void encoder_rope_batched_strided(__nv_bfloat16 *q,
+                                         __nv_bfloat16 *k,
+                                         int total_rows,
+                                         int num_heads,
+                                         int head_dim,
+                                         int q_stride,
+                                         int k_stride) {
+    if (total_rows <= 0) {
+        return;
+    }
+
+    dim3 block(head_dim);
+    dim3 grid(num_heads, total_rows);
+    encoder_rope_batched_strided_kernel<<<grid, block>>>(q, k, d_encoder_row_pos,
+                                                         total_rows, num_heads, head_dim,
+                                                         q_stride, k_stride, 0.5f);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void encoder_copy_strided_hidden_kernel(const __nv_bfloat16 *src,
                                                    __nv_bfloat16 *dst,
                                                    int rows,
@@ -3842,7 +3973,8 @@ static void encoder_attention_slice(cublasHandle_t handle,
                                     int k_stride,
                                     int v_stride,
                                     int num_heads,
-                                    int head_dim) {
+                                    int head_dim,
+                                    int inputs_rope_applied) {
     int can_pipeline;
     int can_simple;
     int used_fa = 0;
@@ -3884,16 +4016,20 @@ static void encoder_attention_slice(cublasHandle_t handle,
     }
 
     if (want_pv_mma_q32_tma) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_q32_tma_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_pv_mma_q32_k32) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_q32_k32_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim,
             q_stride, k_stride, v_stride, num_heads, head_dim);
@@ -3901,56 +4037,70 @@ static void encoder_attention_slice(cublasHandle_t handle,
     }
 
     if (!used_fa && want_pv_mma_q32_k16_reg) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_q32_k16_reg_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_pv_mma_q32) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_q32_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_pv_mma_2pass) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_2pass_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_pv_mma) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pv_mma_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_ws_tma) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_ws_tma_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && want_mma_score) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_mma_score_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads, head_dim);
         used_fa = used_pipeline;
     }
 
     if (!used_fa && can_pipeline && encoder_fa_configure_pipeline_kernel()) {
-        encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
-                                   head_dim, q_stride, k_stride);
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
         used_pipeline = encoder_attention_flash_pipeline_launch(
             q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim, num_heads);
         used_fa = used_pipeline;
@@ -3970,14 +4120,16 @@ static void encoder_attention_slice(cublasHandle_t handle,
             encoder_attention_compare_once(handle, q_slice, k_slice, v_slice, out_slice,
                                            seq_len, hidden_dim, q_stride, k_stride, v_stride,
                                            num_heads, head_dim,
-                                           used_pipeline);
+                                           inputs_rope_applied || used_pipeline);
         }
         return;
     }
 
     CHECK(q_stride == hidden_dim && k_stride == hidden_dim && v_stride == hidden_dim,
           "Strided encoder attention requires Q32_K32 FA path");
-    rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
+    if (!inputs_rope_applied) {
+        rope_encoder(q_slice, k_slice, seq_len, num_heads, head_dim, 0.5f);
+    }
     encoder_attention_note_cublas(seq_len, num_heads);
     encoder_attention_cublas(handle, q_slice, k_slice, v_slice, out_slice,
                              seq_len, hidden_dim, num_heads, head_dim);
@@ -4003,6 +4155,7 @@ static void encoder_forward_internal(
     __nv_bfloat16 *layer_out = hidden;
 
     allocate_encoder_buffers(total_rows, max_seq_len);
+    encoder_prepare_row_positions(seq_lens, seq_offsets, total_rows, num_seqs);
 
     for (int layer = 0; layer < num_layers; layer++) {
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.input_layernorm.weight", layer);
@@ -4022,6 +4175,9 @@ static void encoder_forward_internal(
         if (use_qkv_fused) {
             bf16_linear(handle, d_qkv_buf, d_attn_out, d_encoder_qkv_fused_w[layer],
                         d_encoder_qkv_fused_b[layer], total_rows, 3 * hidden_dim, hidden_dim);
+            encoder_rope_batched_strided(d_qkv_buf, d_qkv_buf + hidden_dim,
+                                         total_rows, num_heads, head_dim,
+                                         3 * hidden_dim, 3 * hidden_dim);
         } else {
             snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.q_proj.weight", layer);
             const Tensor *qw = ws_get_const(ws, name_buf);
@@ -4061,7 +4217,7 @@ static void encoder_forward_internal(
             encoder_attention_slice(handle, q_slice, k_slice, v_slice, out_slice,
                                     seq_len, hidden_dim,
                                     qkv_stride, qkv_stride, qkv_stride,
-                                    num_heads, head_dim);
+                                    num_heads, head_dim, use_qkv_fused);
         }
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.o_proj.weight", layer);
