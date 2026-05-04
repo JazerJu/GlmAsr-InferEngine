@@ -895,6 +895,19 @@ static int linear_proj_pair_same_input(
     __nv_bfloat16 *weight0_scratch = weight_scratch;
     __nv_bfloat16 *weight1_scratch = weight_scratch + (size_t)N * K;
 
+    /* BF16 fusion: copy both weights into scratch for one wide GEMM */
+    if (tw0->dtype == DTYPE_BF16 && tw1->dtype == DTYPE_BF16) {
+        if (weight_scratch == NULL) return 0;
+        CUDA_CHECK(cudaMemcpy(weight0_scratch, tw0->data,
+                              (size_t)N * K * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToDevice));
+        CUDA_CHECK(cudaMemcpy(weight1_scratch, tw1->data,
+                              (size_t)N * K * sizeof(__nv_bfloat16),
+                              cudaMemcpyDeviceToDevice));
+        bf16_linear(handle, out_packed, x, weight0_scratch, NULL, M, 2 * N, K);
+        return 1;
+    }
+
     if (tw0->dtype != DTYPE_UINT8 || tw1->dtype != DTYPE_UINT8) {
         return 0;
     }

@@ -50,13 +50,13 @@ static int64_t parse_nested_int(const char *p, const char *key, const char **end
     return 0;
 }
 
-static int model_decoder_needs_fp4_scratch(const WeightStore *ws)
+static int model_decoder_needs_scratch(const WeightStore *ws)
 {
     const Tensor *probe = ws_get_const(ws, "language_model.model.layers.0.self_attn.q_proj.weight");
     if (probe == NULL) {
         return 1;
     }
-    return probe->dtype == DTYPE_UINT8;
+    return probe->dtype == DTYPE_UINT8 || probe->dtype == DTYPE_BF16;
 }
 
 void model_config_from_json(const char *path, ModelConfig *cfg) {
@@ -178,8 +178,8 @@ int model_load(Model *m, const char *model_dir) {
     cublasCreate(&handle);
     m->cublas = (void*)handle;
 
-    /* Decoder FP4 scratch is only needed for packed-FP4 decoder weights.
-     * Pure BF16 decoder checkpoints can skip this arena entirely. */
+    /* Decoder scratch: needed for FP4 dequant AND for BF16 weight
+     * fusion in linear_proj_pair_same_input (K/V and gate/up). */
     m->dequant_buf.data = NULL;
     m->dequant_buf.dtype = DTYPE_BF16;
     m->dequant_buf.ndim = 2;
@@ -189,7 +189,7 @@ int model_load(Model *m, const char *model_dir) {
     m->dequant_weight_scratch_elems = 0;
     m->dequant_aux_scratch_elems = 0;
 
-    if (model_decoder_needs_fp4_scratch(&m->ws)) {
+    if (model_decoder_needs_scratch(&m->ws)) {
         m->dequant_weight_scratch_elems = (size_t)m->cfg.dec_ffn * (size_t)m->cfg.dec_hidden;
         m->dequant_aux_scratch_elems = m->dequant_weight_scratch_elems;
         size_t dequant_size = (m->dequant_weight_scratch_elems +
