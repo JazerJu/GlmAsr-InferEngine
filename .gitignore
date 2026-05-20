@@ -2,8 +2,12 @@ build/
 glm_asr_infer
 audio_ref.bin
 .omc/
+.codex/
 *.o
 *.cu.o
 *.bin
 *.log
+*.bak
+*.rec
 !README.md
+scheduler_test_bin

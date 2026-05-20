@@ -209,6 +209,7 @@ Infer-engine/
 | `GLMASR_ENCODER_FA_PV_MMA_Q32_K16_REG` | `0` | Experimental FA-long variant: Q32 PV-MMA with K/V tile=16 and register-resident PV accumulators; retained as an occupancy comparison point |
 | `GLMASR_ENCODER_FA_PV_MMA_Q32_K32` | `0` | Experimental FA-long variant: Q32 PV-MMA with K/V tile=32, cp.async staging, register-resident Q/PV fragments, no shared score staging, and direct fragment writeback; current best broad-coverage FA path |
 | `GLMASR_ENCODER_FA_PV_MMA_Q32_TMA` | `0` | Experimental FA-long variant: Q32 PV-MMA plus real TMA K/V producer warp and consumer-only barriers; currently slower than Q32 baseline, kept for TMA-WS profiling |
+| `GLMASR_ENCODER_FA_FA2` | `0` | Experimental FA-long variant: FA2-style 64-row Q tile with 128-row K/V tile, 8-warps/CTA, WMMA QK+PV, cp.async staging, and strided packed-QKV support for long audio |
 | `GLMASR_ENCODER_FA_PV_MMA_2PASS` | `0` | Negative experiment hook: two-pass final-m/l PV-MMA; kept off because it is slower than online PV-MMA |
 | `GLMASR_ENCODER_FA_COMPARE_ONCE` | `0` | One-shot FA vs cuBLAS numerical diff check |
 

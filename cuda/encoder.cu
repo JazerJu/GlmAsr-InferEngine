@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <math.h>
 #include "kernels.cuh"
+#include "flash_fwd_vllm.h"
 #include "../include/types.h"
 
 #define MAX_SEQ_LEN 3000
@@ -180,6 +181,19 @@ static void free_encoder_buffers(void);
 #define ENCODER_FA_Q32_TMA_BYTES (ENCODER_FA_Q32_TMA_K_TILE * ENCODER_FA_HEAD_DIM * (int)sizeof(__nv_bfloat16) * 2)
 #define ENCODER_FA_Q32_TMA_SCORE_STRIDE ENCODER_FA_Q32_TMA_K_TILE
 #define ENCODER_FA_Q32_TMA_PROB_STRIDE ENCODER_FA_Q32_TMA_K_TILE
+#define ENCODER_FA_FA2_Q_TILE 64
+#define ENCODER_FA_FA2_K_TILE 128
+#define ENCODER_FA_FA2_WARPS 8
+#define ENCODER_FA_FA2_THREADS (ENCODER_FA_FA2_WARPS * WARP_SIZE)
+#define ENCODER_FA_FA2_ROW_BLOCK 16
+#define ENCODER_FA_FA2_SCORE_TILE 16
+#define ENCODER_FA_FA2_K_STRIDE (ENCODER_FA_HEAD_DIM + 8)
+#define ENCODER_FA_FA2_V_PAD ENCODER_FA_PIPE_PAD
+#define ENCODER_FA_FA2_PROB_STRIDE (ENCODER_FA_FA2_K_TILE + 8)
+#define ENCODER_FA_FA2_QK_WARPS 4
+#define ENCODER_FA_FA2_PV_WARPS ENCODER_FA_FA2_WARPS
+#define ENCODER_FA_FA2_N_TILE 32
+#define ENCODER_FA_FA2_N_SUBS 2
 #define ENCODER_FA_DEFAULT_MIN_SEQ 1500
 #define ENCODER_FA_DEFAULT_LONG_MIN_SEQ ENCODER_FA_DEFAULT_MIN_SEQ
 #define ENCODER_FA_DEFAULT_SMEM_LIMIT (99 * 1024)
@@ -292,10 +306,34 @@ static int encoder_fa_pv_mma_q32_k32_enabled(void) {
     return cached;
 }
 
+static int encoder_fa_mma_batched_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_BATCHED", 0, 0, 1);
+    }
+    return cached;
+}
+
 static int encoder_fa_pv_mma_q32_tma_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_PV_MMA_Q32_TMA", 0, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_fa2_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_FA2", 0, 0, 1);
+    }
+    return cached;
+}
+
+static int encoder_fa_vllm_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_VLLM", 0, 0, 1);
     }
     return cached;
 }
@@ -2026,6 +2064,553 @@ void encoder_flash_attention_tile_kernel_pv_mma_q32_k32(
 #endif
 }
 
+__global__ __launch_bounds__(ENCODER_FA_FA2_THREADS, 1)
+void encoder_flash_attention_tile_kernel_fa2(
+    const __nv_bfloat16 *q,
+    const __nv_bfloat16 *k,
+    const __nv_bfloat16 *v,
+    __nv_bfloat16 *out,
+    int seq_len,
+    int hidden_dim,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    int num_heads)
+{
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)
+    (void)q;
+    (void)k;
+    (void)v;
+    (void)out;
+    (void)seq_len;
+    (void)hidden_dim;
+    (void)q_stride;
+    (void)k_stride;
+    (void)v_stride;
+    (void)num_heads;
+#else
+    __shared__ __align__(16) __nv_bfloat16 sh_q[ENCODER_FA_FA2_Q_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __align__(16) union {
+        __nv_bfloat16 k[ENCODER_FA_FA2_K_TILE][ENCODER_FA_FA2_K_STRIDE];
+        __nv_bfloat16 prob[ENCODER_FA_FA2_Q_TILE][ENCODER_FA_FA2_PROB_STRIDE];
+    } sh_k_prob;
+    __shared__ __align__(16) __nv_bfloat162 sh_v[ENCODER_FA_FA2_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_FA2_V_PAD];
+    __shared__ float sh_m[ENCODER_FA_FA2_Q_TILE];
+    __shared__ float sh_l[ENCODER_FA_FA2_Q_TILE];
+    __shared__ float sh_alpha[ENCODER_FA_FA2_Q_TILE];
+
+    int lane = threadIdx.x & (WARP_SIZE - 1);
+    int warp = threadIdx.x / WARP_SIZE;
+    int q_start = blockIdx.x * ENCODER_FA_FA2_Q_TILE;
+    int head = blockIdx.y;
+    const int v_ld = (ENCODER_FA_HEAD_PAIRS + ENCODER_FA_FA2_V_PAD) * 2;
+
+    if (head >= num_heads) {
+        return;
+    }
+
+    for (int idx = threadIdx.x; idx < ENCODER_FA_FA2_Q_TILE * ENCODER_FA_HEAD_DIM; idx += blockDim.x) {
+        int tq = idx / ENCODER_FA_HEAD_DIM;
+        int td = idx % ENCODER_FA_HEAD_DIM;
+        int q_row = q_start + tq;
+        __nv_bfloat16 q_val = __float2bfloat16(0.0f);
+        if (q_row < seq_len) {
+            float qf = __bfloat162float(q[(size_t)q_row * q_stride + head * ENCODER_FA_HEAD_DIM + td]);
+            q_val = __float2bfloat16_rn(qf * 0.125f);
+        }
+        sh_q[tq][td] = q_val;
+    }
+    if (threadIdx.x < ENCODER_FA_FA2_Q_TILE) {
+        sh_m[threadIdx.x] = -INFINITY;
+        sh_l[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                           ENCODER_FA_FA2_ROW_BLOCK,
+                           ENCODER_FA_FA2_SCORE_TILE,
+                           ENCODER_QK_MMA_TILE,
+                           __nv_bfloat16,
+                           nvcuda::wmma::row_major> q_frag[ENCODER_FA_HEAD_DIM / ENCODER_QK_MMA_TILE];
+    if (warp < ENCODER_FA_FA2_QK_WARPS) {
+        int row_base = warp * ENCODER_FA_FA2_ROW_BLOCK;
+#pragma unroll
+        for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+            nvcuda::wmma::load_matrix_sync(q_frag[d / ENCODER_QK_MMA_TILE],
+                                           &sh_q[row_base][d],
+                                           ENCODER_FA_HEAD_DIM);
+        }
+    }
+
+    int pv_row_base = (warp / 2) * ENCODER_FA_FA2_ROW_BLOCK;
+    int pv_n_col = (warp & 1) * ENCODER_FA_FA2_N_TILE;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                           ENCODER_FA_FA2_ROW_BLOCK,
+                           ENCODER_FA_FA2_SCORE_TILE,
+                           ENCODER_FA_FA2_SCORE_TILE,
+                           float> pv_frag[ENCODER_FA_FA2_N_SUBS];
+#pragma unroll
+    for (int n_sub = 0; n_sub < ENCODER_FA_FA2_N_SUBS; n_sub++) {
+        nvcuda::wmma::fill_fragment(pv_frag[n_sub], 0.0f);
+    }
+
+    for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_FA2_K_TILE) {
+        int tile_len = seq_len - k_start;
+        if (tile_len > ENCODER_FA_FA2_K_TILE) {
+            tile_len = ENCODER_FA_FA2_K_TILE;
+        }
+        int tile_elems = tile_len * ENCODER_FA_HEAD_OCTETS;
+        for (int idx = threadIdx.x; idx < tile_elems; idx += blockDim.x) {
+            int tk = idx / ENCODER_FA_HEAD_OCTETS;
+            int td = idx % ENCODER_FA_HEAD_OCTETS;
+            int k_row = k_start + tk;
+            int bf16_col = td * 8;
+            int pair_col = td * 4;
+            const __nv_bfloat16 *k_ptr = k + (size_t)k_row * k_stride + head * ENCODER_FA_HEAD_DIM;
+            const __nv_bfloat16 *v_ptr = v + (size_t)k_row * v_stride + head * ENCODER_FA_HEAD_DIM;
+            const uint4 *k_ptr_u4 = reinterpret_cast<const uint4 *>(k_ptr);
+            const uint4 *v_ptr_u4 = reinterpret_cast<const uint4 *>(v_ptr);
+            __nv_bfloat16 *sh_k_dst = &sh_k_prob.k[tk][bf16_col];
+            __nv_bfloat162 *sh_v_dst = &sh_v[tk][pair_col];
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_k_dst)), "l"(k_ptr_u4 + td));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_v_dst)), "l"(v_ptr_u4 + td));
+        }
+        asm volatile("cp.async.commit_group;\n" : :);
+        asm volatile("cp.async.wait_group 0;\n" : :);
+        __syncthreads();
+
+        if (warp < ENCODER_FA_FA2_QK_WARPS) {
+            int row_base = warp * ENCODER_FA_FA2_ROW_BLOCK;
+            int lane_group = lane >> 2;
+            unsigned row_group_mask = 0xFu << (lane_group * 4);
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                   ENCODER_FA_FA2_ROW_BLOCK,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   ENCODER_QK_MMA_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::col_major> b_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                                   ENCODER_FA_FA2_ROW_BLOCK,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   ENCODER_QK_MMA_TILE,
+                                   float> c_frag[ENCODER_FA_FA2_K_TILE / ENCODER_FA_FA2_SCORE_TILE];
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_FA2_K_TILE / ENCODER_FA_FA2_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_FA2_SCORE_TILE;
+                nvcuda::wmma::fill_fragment(c_frag[sub_idx], 0.0f);
+                if (sub >= tile_len) {
+                    continue;
+                }
+#pragma unroll
+                for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+                    nvcuda::wmma::load_matrix_sync(b_frag, &sh_k_prob.k[sub][d], ENCODER_FA_FA2_K_STRIDE);
+                    nvcuda::wmma::mma_sync(c_frag[sub_idx], q_frag[d / ENCODER_QK_MMA_TILE], b_frag, c_frag[sub_idx]);
+                }
+            }
+
+            float row_max_low = -INFINITY;
+            float row_max_high = -INFINITY;
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_FA2_K_TILE / ENCODER_FA_FA2_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_FA2_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float score = (tk < tile_len) ? c_frag[sub_idx].x[frag_idx] : -INFINITY;
+                    if (local_row < 8) {
+                        row_max_low = fmaxf(row_max_low, score);
+                    } else {
+                        row_max_high = fmaxf(row_max_high, score);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                row_max_low = fmaxf(row_max_low, __shfl_xor_sync(row_group_mask, row_max_low, offset));
+                row_max_high = fmaxf(row_max_high, __shfl_xor_sync(row_group_mask, row_max_high, offset));
+            }
+
+            float old_m_low = sh_m[row_base + lane_group];
+            float old_l_low = sh_l[row_base + lane_group];
+            float old_m_high = sh_m[row_base + lane_group + 8];
+            float old_l_high = sh_l[row_base + lane_group + 8];
+            float new_m_low = fmaxf(old_m_low, row_max_low);
+            float new_m_high = fmaxf(old_m_high, row_max_high);
+            float p_sum_low = 0.0f;
+            float p_sum_high = 0.0f;
+
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_FA2_K_TILE / ENCODER_FA_FA2_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_FA2_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float p = 0.0f;
+                    if (tk < tile_len) {
+                        float new_m = (local_row < 8) ? new_m_low : new_m_high;
+                        p = encoder_fa_fast_exp(c_frag[sub_idx].x[frag_idx] - new_m);
+                    }
+                    sh_k_prob.prob[row_base + local_row][tk] = __float2bfloat16_rn(p);
+                    if (local_row < 8) {
+                        p_sum_low += p;
+                    } else {
+                        p_sum_high += p;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                p_sum_low += __shfl_xor_sync(row_group_mask, p_sum_low, offset);
+                p_sum_high += __shfl_xor_sync(row_group_mask, p_sum_high, offset);
+            }
+
+            if ((lane & 3) == 0) {
+                float alpha_low = encoder_fa_fast_exp(old_m_low - new_m_low);
+                float alpha_high = encoder_fa_fast_exp(old_m_high - new_m_high);
+                sh_m[row_base + lane_group] = new_m_low;
+                sh_l[row_base + lane_group] = old_l_low * alpha_low + p_sum_low;
+                sh_alpha[row_base + lane_group] = alpha_low;
+                sh_m[row_base + lane_group + 8] = new_m_high;
+                sh_l[row_base + lane_group + 8] = old_l_high * alpha_high + p_sum_high;
+                sh_alpha[row_base + lane_group + 8] = alpha_high;
+            }
+        }
+        __syncthreads();
+
+        if (warp < ENCODER_FA_FA2_PV_WARPS) {
+            const __nv_bfloat16 *sh_v_bf16 = reinterpret_cast<const __nv_bfloat16 *>(&sh_v[0][0]);
+            if (k_start != 0) {
+#pragma unroll
+                for (int n_sub = 0; n_sub < ENCODER_FA_FA2_N_SUBS; n_sub++) {
+                    for (int frag_idx = 0; frag_idx < pv_frag[n_sub].num_elements; frag_idx++) {
+                        int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                        pv_frag[n_sub].x[frag_idx] *= sh_alpha[pv_row_base + local_row];
+                    }
+                }
+            }
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                                   ENCODER_FA_FA2_ROW_BLOCK,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::row_major> p_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                   ENCODER_FA_FA2_ROW_BLOCK,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   ENCODER_FA_FA2_SCORE_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::row_major> v_frag;
+            for (int sub = 0; sub < ENCODER_FA_FA2_K_TILE; sub += ENCODER_FA_FA2_SCORE_TILE) {
+                nvcuda::wmma::load_matrix_sync(p_frag, &sh_k_prob.prob[pv_row_base][sub], ENCODER_FA_FA2_PROB_STRIDE);
+#pragma unroll
+                for (int n_sub = 0; n_sub < ENCODER_FA_FA2_N_SUBS; n_sub++) {
+                    nvcuda::wmma::load_matrix_sync(v_frag, &sh_v_bf16[sub * v_ld + pv_n_col + n_sub * ENCODER_FA_FA2_SCORE_TILE], v_ld);
+                    nvcuda::wmma::mma_sync(pv_frag[n_sub], p_frag, v_frag, pv_frag[n_sub]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x < ENCODER_FA_FA2_Q_TILE) {
+        sh_alpha[threadIdx.x] = __frcp_rn(sh_l[threadIdx.x]);
+    }
+    __syncthreads();
+
+    if (warp < ENCODER_FA_FA2_PV_WARPS) {
+#pragma unroll
+        for (int n_sub = 0; n_sub < ENCODER_FA_FA2_N_SUBS; n_sub++) {
+            for (int frag_idx = 0; frag_idx < pv_frag[n_sub].num_elements; frag_idx++) {
+                int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                int row = pv_row_base + local_row;
+                int col = pv_n_col + n_sub * ENCODER_FA_FA2_SCORE_TILE + local_col;
+                int q_idx = q_start + row;
+                if (q_idx < seq_len) {
+                    out[(size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM + col] =
+                        __float2bfloat16_rn(pv_frag[n_sub].x[frag_idx] * sh_alpha[row]);
+                }
+            }
+        }
+    }
+#endif
+}
+
+__global__ __launch_bounds__(ENCODER_FA_Q32_THREADS, 4)
+void encoder_flash_attention_tile_kernel_pv_mma_q32_k32_batched(
+    const __nv_bfloat16 *q,
+    const __nv_bfloat16 *k,
+    const __nv_bfloat16 *v,
+    __nv_bfloat16 *out,
+    const int *seq_lens,
+    const int *seq_offsets,
+    int num_seqs,
+    int hidden_dim,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    int num_heads)
+{
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ < 800)
+    (void)q;(void)k;(void)v;(void)out;
+    (void)seq_lens;(void)seq_offsets;(void)num_seqs;
+    (void)hidden_dim;(void)q_stride;(void)k_stride;(void)v_stride;(void)num_heads;
+#else
+    int seq_idx = blockIdx.z;
+    if (seq_idx >= num_seqs) return;
+    int seq_len = seq_lens[seq_idx];
+    int seq_offset = seq_offsets[seq_idx];
+
+    const __nv_bfloat16 *q_seq = q + (size_t)seq_offset * q_stride;
+    const __nv_bfloat16 *k_seq = k + (size_t)seq_offset * k_stride;
+    const __nv_bfloat16 *v_seq = v + (size_t)seq_offset * v_stride;
+    __nv_bfloat16 *out_seq = out + (size_t)seq_offset * hidden_dim;
+
+    __shared__ __align__(16) __nv_bfloat16 sh_q[ENCODER_FA_Q32_TILE][ENCODER_FA_HEAD_DIM];
+    __shared__ __align__(16) __nv_bfloat16 sh_k[ENCODER_FA_Q32_K32_K_TILE][ENCODER_FA_Q32_K32_K_STRIDE];
+    __shared__ __align__(16) __nv_bfloat162 sh_v[ENCODER_FA_Q32_K32_K_TILE][ENCODER_FA_HEAD_PAIRS + ENCODER_FA_Q32_K32_V_PAD];
+    __shared__ __align__(16) __nv_bfloat16 sh_prob[ENCODER_FA_Q32_TILE][ENCODER_FA_Q32_K32_PROB_STRIDE];
+    __shared__ float sh_m[ENCODER_FA_Q32_TILE];
+    __shared__ float sh_l[ENCODER_FA_Q32_TILE];
+    __shared__ float sh_alpha[ENCODER_FA_Q32_TILE];
+
+    int lane = threadIdx.x & (WARP_SIZE - 1);
+    int warp = threadIdx.x / WARP_SIZE;
+    int q_start = blockIdx.x * ENCODER_FA_Q32_TILE;
+    int head = blockIdx.y;
+    const int v_ld = (ENCODER_FA_HEAD_PAIRS + ENCODER_FA_Q32_K32_V_PAD) * 2;
+
+    if (head >= num_heads) {
+        return;
+    }
+    if (q_start >= seq_len) return;
+
+    for (int idx = threadIdx.x; idx < ENCODER_FA_Q32_TILE * ENCODER_FA_HEAD_DIM; idx += blockDim.x) {
+        int tq = idx / ENCODER_FA_HEAD_DIM;
+        int td = idx % ENCODER_FA_HEAD_DIM;
+        int q_row = q_start + tq;
+        __nv_bfloat16 q_val = __float2bfloat16(0.0f);
+        if (q_row < seq_len) {
+            float qf = __bfloat162float(q_seq[(size_t)q_row * q_stride + head * ENCODER_FA_HEAD_DIM + td]);
+            q_val = __float2bfloat16_rn(qf * 0.125f);
+        }
+        sh_q[tq][td] = q_val;
+    }
+    if (threadIdx.x < ENCODER_FA_Q32_TILE) {
+        sh_m[threadIdx.x] = -INFINITY;
+        sh_l[threadIdx.x] = 0.0f;
+    }
+    __syncthreads();
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                           ENCODER_FA_Q32_ROW_BLOCK,
+                           ENCODER_FA_PV_MMA_SCORE_TILE,
+                           ENCODER_QK_MMA_TILE,
+                           __nv_bfloat16,
+                           nvcuda::wmma::row_major> q_frag[ENCODER_FA_HEAD_DIM / ENCODER_QK_MMA_TILE];
+    if (warp < 2) {
+        int row_base = warp * ENCODER_FA_Q32_ROW_BLOCK;
+#pragma unroll
+        for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+            nvcuda::wmma::load_matrix_sync(q_frag[d / ENCODER_QK_MMA_TILE],
+                                           &sh_q[row_base][d],
+                                           ENCODER_FA_HEAD_DIM);
+        }
+    }
+
+    int pv_row_base = (warp / ENCODER_FA_PV_MMA_N_WARPS) * ENCODER_FA_Q32_ROW_BLOCK;
+    int pv_n_col = (warp & (ENCODER_FA_PV_MMA_N_WARPS - 1)) * ENCODER_FA_PV_MMA_N_TILE;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                           ENCODER_FA_Q32_ROW_BLOCK,
+                           ENCODER_FA_PV_MMA_N_TILE,
+                           ENCODER_FA_PV_MMA_SCORE_TILE,
+                           float> pv_frag;
+    nvcuda::wmma::fill_fragment(pv_frag, 0.0f);
+
+    for (int k_start = 0; k_start < seq_len; k_start += ENCODER_FA_Q32_K32_K_TILE) {
+        int tile_len = seq_len - k_start;
+        if (tile_len > ENCODER_FA_Q32_K32_K_TILE) {
+            tile_len = ENCODER_FA_Q32_K32_K_TILE;
+        }
+        int tile_elems = tile_len * ENCODER_FA_HEAD_OCTETS;
+        for (int idx = threadIdx.x; idx < tile_elems; idx += blockDim.x) {
+            int tk = idx / ENCODER_FA_HEAD_OCTETS;
+            int td = idx % ENCODER_FA_HEAD_OCTETS;
+            int k_row = k_start + tk;
+            int bf16_col = td * 8;
+            int pair_col = td * 4;
+            const __nv_bfloat16 *k_ptr = k_seq + (size_t)k_row * k_stride + head * ENCODER_FA_HEAD_DIM;
+            const __nv_bfloat16 *v_ptr = v_seq + (size_t)k_row * v_stride + head * ENCODER_FA_HEAD_DIM;
+            const uint4 *k_ptr_u4 = reinterpret_cast<const uint4 *>(k_ptr);
+            const uint4 *v_ptr_u4 = reinterpret_cast<const uint4 *>(v_ptr);
+            __nv_bfloat16 *sh_k_dst = &sh_k[tk][bf16_col];
+            __nv_bfloat162 *sh_v_dst = &sh_v[tk][pair_col];
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_k_dst)), "l"(k_ptr_u4 + td));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"((unsigned)__cvta_generic_to_shared(sh_v_dst)), "l"(v_ptr_u4 + td));
+        }
+        asm volatile("cp.async.commit_group;\n" : :);
+        asm volatile("cp.async.wait_group 0;\n" : :);
+        __syncthreads();
+
+        if (warp < 2) {
+            int row_base = warp * ENCODER_FA_Q32_ROW_BLOCK;
+            int lane_group = lane >> 2;
+            unsigned row_group_mask = 0xFu << (lane_group * 4);
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                   ENCODER_FA_Q32_ROW_BLOCK,
+                                   ENCODER_FA_PV_MMA_SCORE_TILE,
+                                   ENCODER_QK_MMA_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::col_major> b_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::accumulator,
+                                   ENCODER_FA_Q32_ROW_BLOCK,
+                                   ENCODER_FA_PV_MMA_SCORE_TILE,
+                                   ENCODER_QK_MMA_TILE,
+                                   float> c_frag[ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE];
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+                nvcuda::wmma::fill_fragment(c_frag[sub_idx], 0.0f);
+                if (sub >= tile_len) {
+                    continue;
+                }
+                for (int d = 0; d < ENCODER_FA_HEAD_DIM; d += ENCODER_QK_MMA_TILE) {
+                    nvcuda::wmma::load_matrix_sync(b_frag, &sh_k[sub][d], ENCODER_FA_Q32_K32_K_STRIDE);
+                    nvcuda::wmma::mma_sync(c_frag[sub_idx], q_frag[d / ENCODER_QK_MMA_TILE], b_frag, c_frag[sub_idx]);
+                }
+            }
+
+            float row_max_low = -INFINITY;
+            float row_max_high = -INFINITY;
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float score = (tk < tile_len) ? c_frag[sub_idx].x[frag_idx] : -INFINITY;
+                    if (local_row < 8) {
+                        row_max_low = fmaxf(row_max_low, score);
+                    } else {
+                        row_max_high = fmaxf(row_max_high, score);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                row_max_low = fmaxf(row_max_low, __shfl_xor_sync(row_group_mask, row_max_low, offset));
+                row_max_high = fmaxf(row_max_high, __shfl_xor_sync(row_group_mask, row_max_high, offset));
+            }
+
+            float old_m_low = sh_m[row_base + lane_group];
+            float old_l_low = sh_l[row_base + lane_group];
+            float old_m_high = sh_m[row_base + lane_group + 8];
+            float old_l_high = sh_l[row_base + lane_group + 8];
+            float new_m_low = fmaxf(old_m_low, row_max_low);
+            float new_m_high = fmaxf(old_m_high, row_max_high);
+            float p_sum_low = 0.0f;
+            float p_sum_high = 0.0f;
+
+#pragma unroll
+            for (int sub_idx = 0; sub_idx < ENCODER_FA_Q32_K32_K_TILE / ENCODER_FA_PV_MMA_SCORE_TILE; sub_idx++) {
+                int sub = sub_idx * ENCODER_FA_PV_MMA_SCORE_TILE;
+#pragma unroll
+                for (int frag_idx = 0; frag_idx < c_frag[sub_idx].num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+                    int tk = sub + local_col;
+                    float p = 0.0f;
+                    if (tk < tile_len) {
+                        float new_m = (local_row < 8) ? new_m_low : new_m_high;
+                        p = encoder_fa_fast_exp(c_frag[sub_idx].x[frag_idx] - new_m);
+                    }
+                    sh_prob[row_base + local_row][tk] = __float2bfloat16_rn(p);
+                    if (local_row < 8) {
+                        p_sum_low += p;
+                    } else {
+                        p_sum_high += p;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int offset = 2; offset > 0; offset >>= 1) {
+                p_sum_low += __shfl_xor_sync(row_group_mask, p_sum_low, offset);
+                p_sum_high += __shfl_xor_sync(row_group_mask, p_sum_high, offset);
+            }
+
+            if ((lane & 3) == 0) {
+                float alpha_low = encoder_fa_fast_exp(old_m_low - new_m_low);
+                float alpha_high = encoder_fa_fast_exp(old_m_high - new_m_high);
+                sh_m[row_base + lane_group] = new_m_low;
+                sh_l[row_base + lane_group] = old_l_low * alpha_low + p_sum_low;
+                sh_alpha[row_base + lane_group] = alpha_low;
+                sh_m[row_base + lane_group + 8] = new_m_high;
+                sh_l[row_base + lane_group + 8] = old_l_high * alpha_high + p_sum_high;
+                sh_alpha[row_base + lane_group + 8] = alpha_high;
+            }
+        }
+        __syncthreads();
+
+        if (warp < ENCODER_FA_Q32_PV_WARPS) {
+            const __nv_bfloat16 *sh_v_bf16 = reinterpret_cast<const __nv_bfloat16 *>(&sh_v[0][0]);
+            if (k_start != 0) {
+                for (int frag_idx = 0; frag_idx < pv_frag.num_elements; frag_idx++) {
+                    int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+                    pv_frag.x[frag_idx] *= sh_alpha[pv_row_base + local_row];
+                }
+            }
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_a,
+                                   ENCODER_FA_Q32_ROW_BLOCK,
+                                   ENCODER_FA_PV_MMA_N_TILE,
+                                   ENCODER_FA_PV_MMA_SCORE_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::row_major> p_frag;
+            nvcuda::wmma::fragment<nvcuda::wmma::matrix_b,
+                                   ENCODER_FA_Q32_ROW_BLOCK,
+                                   ENCODER_FA_PV_MMA_N_TILE,
+                                   ENCODER_FA_PV_MMA_SCORE_TILE,
+                                   __nv_bfloat16,
+                                   nvcuda::wmma::row_major> v_mma_frag;
+            for (int sub = 0; sub < ENCODER_FA_Q32_K32_K_TILE; sub += ENCODER_FA_PV_MMA_SCORE_TILE) {
+                nvcuda::wmma::load_matrix_sync(p_frag, &sh_prob[pv_row_base][sub], ENCODER_FA_Q32_K32_PROB_STRIDE);
+                nvcuda::wmma::load_matrix_sync(v_mma_frag, &sh_v_bf16[sub * v_ld + pv_n_col], v_ld);
+                nvcuda::wmma::mma_sync(pv_frag, p_frag, v_mma_frag, pv_frag);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x < ENCODER_FA_Q32_TILE) {
+        sh_alpha[threadIdx.x] = __frcp_rn(sh_l[threadIdx.x]);
+    }
+    __syncthreads();
+
+    if (warp < ENCODER_FA_Q32_PV_WARPS) {
+        for (int frag_idx = 0; frag_idx < pv_frag.num_elements; frag_idx++) {
+            int local_row = (lane >> 2) + ((frag_idx & 2) ? 8 : 0);
+            int local_col = ((lane & 3) << 1) + (frag_idx & 1) + ((frag_idx & 4) ? 8 : 0);
+            int row = pv_row_base + local_row;
+            int col = pv_n_col + local_col;
+            int q_idx = q_start + row;
+            if (q_idx < seq_len) {
+                out_seq[(size_t)q_idx * hidden_dim + head * ENCODER_FA_HEAD_DIM + col] =
+                    __float2bfloat16_rn(pv_frag.x[frag_idx] * sh_alpha[row]);
+            }
+        }
+    }
+#endif
+}
+
 __global__ __launch_bounds__(ENCODER_FA_Q32_THREADS, 4)
 void encoder_flash_attention_tile_kernel_pv_mma_q32_k16_reg(
     const __nv_bfloat16 *q,
@@ -3349,9 +3934,9 @@ static int encoder_attention_flash_pv_mma_q32_launch(__nv_bfloat16 *q_slice,
 }
 
 static int encoder_attention_flash_pv_mma_q32_k32_launch(__nv_bfloat16 *q_slice,
-                                                         __nv_bfloat16 *k_slice,
-                                                         __nv_bfloat16 *v_slice,
-                                                         __nv_bfloat16 *out_slice,
+                                                          __nv_bfloat16 *k_slice,
+                                                          __nv_bfloat16 *v_slice,
+                                                          __nv_bfloat16 *out_slice,
                                                          int seq_len,
                                                          int hidden_dim,
                                                          int q_stride,
@@ -3383,9 +3968,44 @@ static int encoder_attention_flash_pv_mma_q32_k32_launch(__nv_bfloat16 *q_slice,
     return 1;
 }
 
+static int encoder_attention_flash_fa2_launch(__nv_bfloat16 *q_slice,
+                                              __nv_bfloat16 *k_slice,
+                                              __nv_bfloat16 *v_slice,
+                                              __nv_bfloat16 *out_slice,
+                                              int seq_len,
+                                              int hidden_dim,
+                                              int q_stride,
+                                              int k_stride,
+                                              int v_stride,
+                                              int num_heads,
+                                              int head_dim) {
+    dim3 block;
+    dim3 grid;
+
+    if (q_slice == NULL || k_slice == NULL || v_slice == NULL || out_slice == NULL) {
+        return 0;
+    }
+    if (!encoder_qk_mma_supported()) {
+        return 0;
+    }
+    if (head_dim != ENCODER_FA_HEAD_DIM || seq_len <= 0 || hidden_dim <= 0 ||
+        q_stride < hidden_dim || k_stride < hidden_dim || v_stride < hidden_dim ||
+        num_heads <= 0) {
+        return 0;
+    }
+
+    block = dim3(ENCODER_FA_FA2_THREADS);
+    grid = dim3((seq_len + ENCODER_FA_FA2_Q_TILE - 1) / ENCODER_FA_FA2_Q_TILE, num_heads);
+    encoder_flash_attention_tile_kernel_fa2<<<grid, block>>>(
+        q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim,
+        q_stride, k_stride, v_stride, num_heads);
+    CUDA_CHECK(cudaGetLastError());
+    return 1;
+}
+
 static int encoder_attention_flash_pv_mma_q32_k16_reg_launch(__nv_bfloat16 *q_slice,
-                                                             __nv_bfloat16 *k_slice,
-                                                             __nv_bfloat16 *v_slice,
+                                                              __nv_bfloat16 *k_slice,
+                                                              __nv_bfloat16 *v_slice,
                                                              __nv_bfloat16 *out_slice,
                                                              int seq_len,
                                                              int hidden_dim,
@@ -3962,6 +4582,42 @@ cleanup:
     }
 }
 
+static void encoder_attention_slice_batched(cublasHandle_t handle,
+                                             __nv_bfloat16 *q_base,
+                                             __nv_bfloat16 *k_base,
+                                             __nv_bfloat16 *v_base,
+                                             __nv_bfloat16 *out_base,
+                                             const int *seq_lens,
+                                             const int *seq_offsets,
+                                             int num_seqs,
+                                             int max_seq_len,
+                                             int hidden_dim,
+                                             int q_stride,
+                                             int k_stride,
+                                             int v_stride,
+                                             int num_heads,
+                                             int head_dim,
+                                             int inputs_rope_applied) {
+    if (num_seqs <= 0 || max_seq_len <= 0) return;
+    if (!encoder_qk_mma_supported()) return;
+
+    if (!inputs_rope_applied) {
+        encoder_rope_batched_strided(q_base, k_base,
+                                     max_seq_len * num_seqs,
+                                     num_heads, head_dim, q_stride, k_stride);
+    }
+
+    dim3 block(ENCODER_FA_Q32_THREADS);
+    dim3 grid((max_seq_len + ENCODER_FA_Q32_TILE - 1) / ENCODER_FA_Q32_TILE,
+              num_heads,
+              num_seqs);
+    encoder_flash_attention_tile_kernel_pv_mma_q32_k32_batched<<<grid, block>>>(
+        q_base, k_base, v_base, out_base,
+        seq_lens, seq_offsets, num_seqs, hidden_dim,
+        q_stride, k_stride, v_stride, num_heads);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void encoder_attention_slice(cublasHandle_t handle,
                                     __nv_bfloat16 *q_slice,
                                     __nv_bfloat16 *k_slice,
@@ -3987,6 +4643,8 @@ static void encoder_attention_slice(cublasHandle_t handle,
     int want_pv_mma_q32_k16_reg = 0;
     int want_pv_mma_q32_k32 = 0;
     int want_pv_mma_q32_tma = 0;
+    int want_fa2 = 0;
+    int want_vllm = 0;
     int strided_inputs;
 
     if (seq_len <= 0) {
@@ -3996,6 +4654,8 @@ static void encoder_attention_slice(cublasHandle_t handle,
     can_pipeline = encoder_fa_pipeline_can_implement(seq_len, hidden_dim, num_heads, head_dim);
     can_simple = encoder_fa_simple_can_implement(seq_len, hidden_dim, num_heads, head_dim);
     strided_inputs = (q_stride != hidden_dim || k_stride != hidden_dim || v_stride != hidden_dim);
+    want_fa2 = can_pipeline && encoder_fa_fa2_enabled();
+    want_vllm = encoder_fa_vllm_enabled() && flash_fwd_vllm_available();
     want_pv_mma_q32_tma = can_pipeline && encoder_fa_pv_mma_q32_tma_enabled();
     want_pv_mma_q32_k32 = can_pipeline && encoder_fa_pv_mma_q32_k32_enabled();
     want_pv_mma_q32_k16_reg = can_pipeline && encoder_fa_pv_mma_q32_k16_reg_enabled();
@@ -4015,7 +4675,30 @@ static void encoder_attention_slice(cublasHandle_t handle,
         want_mma_score = 0;
     }
 
-    if (want_pv_mma_q32_tma) {
+    if (!used_fa && want_vllm) {
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
+        used_pipeline = flash_fwd_vllm_launch(
+            (void *)q_slice, (void *)k_slice, (void *)v_slice,
+            (void *)out_slice, seq_len, hidden_dim,
+            q_stride, k_stride, v_stride, num_heads, head_dim);
+        used_fa = used_pipeline;
+    }
+
+    if (!used_fa && want_fa2) {
+        if (!inputs_rope_applied) {
+            encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
+                                       head_dim, q_stride, k_stride);
+        }
+        used_pipeline = encoder_attention_flash_fa2_launch(
+            q_slice, k_slice, v_slice, out_slice, seq_len, hidden_dim,
+            q_stride, k_stride, v_stride, num_heads, head_dim);
+        used_fa = used_pipeline;
+    }
+
+    if (!used_fa && want_pv_mma_q32_tma) {
         if (!inputs_rope_applied) {
             encoder_rope_maybe_strided(q_slice, k_slice, seq_len, hidden_dim, num_heads,
                                        head_dim, q_stride, k_stride);
@@ -4199,25 +4882,40 @@ static void encoder_forward_internal(
                         vb ? (__nv_bfloat16 *)vb->data : NULL, total_rows, hidden_dim, hidden_dim);
         }
 
-        for (int seq_idx = 0; seq_idx < num_seqs; seq_idx++) {
-            int seq_len = seq_lens[seq_idx];
-            int seq_offset = seq_offsets[seq_idx];
-            __nv_bfloat16 *q_slice = use_qkv_fused ?
-                d_qkv_buf + (size_t)seq_offset * (size_t)(3 * hidden_dim) :
-                d_q_buf + (size_t)seq_offset * hidden_dim;
-            __nv_bfloat16 *k_slice = use_qkv_fused ?
-                q_slice + hidden_dim :
-                d_k_buf + (size_t)seq_offset * hidden_dim;
-            __nv_bfloat16 *v_slice = use_qkv_fused ?
-                q_slice + (size_t)2 * hidden_dim :
-                d_v_buf + (size_t)seq_offset * hidden_dim;
-            __nv_bfloat16 *out_slice = d_attn_out + (size_t) seq_offset * hidden_dim;
+        int use_batched_fa = encoder_fa_mma_batched_enabled() &&
+                             encoder_fa_pv_mma_q32_k32_enabled() &&
+                             num_seqs > 1;
+        if (use_batched_fa) {
+            __nv_bfloat16 *q_base = use_qkv_fused ? d_qkv_buf : d_q_buf;
+            __nv_bfloat16 *k_base = use_qkv_fused ? d_qkv_buf + hidden_dim : d_k_buf;
+            __nv_bfloat16 *v_base = use_qkv_fused ? d_qkv_buf + 2 * hidden_dim : d_v_buf;
             int qkv_stride = use_qkv_fused ? 3 * hidden_dim : hidden_dim;
+            encoder_attention_slice_batched(handle, q_base, k_base, v_base, d_attn_out,
+                                            d_encoder_seq_lens, d_encoder_seq_offsets,
+                                            num_seqs, max_seq_len, hidden_dim,
+                                            qkv_stride, qkv_stride, qkv_stride,
+                                            num_heads, head_dim, use_qkv_fused);
+        } else {
+            for (int seq_idx = 0; seq_idx < num_seqs; seq_idx++) {
+                int seq_len = seq_lens[seq_idx];
+                int seq_offset = seq_offsets[seq_idx];
+                __nv_bfloat16 *q_slice = use_qkv_fused ?
+                    d_qkv_buf + (size_t)seq_offset * (size_t)(3 * hidden_dim) :
+                    d_q_buf + (size_t)seq_offset * hidden_dim;
+                __nv_bfloat16 *k_slice = use_qkv_fused ?
+                    q_slice + hidden_dim :
+                    d_k_buf + (size_t)seq_offset * hidden_dim;
+                __nv_bfloat16 *v_slice = use_qkv_fused ?
+                    q_slice + (size_t)2 * hidden_dim :
+                    d_v_buf + (size_t)seq_offset * hidden_dim;
+                __nv_bfloat16 *out_slice = d_attn_out + (size_t) seq_offset * hidden_dim;
+                int qkv_stride = use_qkv_fused ? 3 * hidden_dim : hidden_dim;
 
-            encoder_attention_slice(handle, q_slice, k_slice, v_slice, out_slice,
-                                    seq_len, hidden_dim,
-                                    qkv_stride, qkv_stride, qkv_stride,
-                                    num_heads, head_dim, use_qkv_fused);
+                encoder_attention_slice(handle, q_slice, k_slice, v_slice, out_slice,
+                                        seq_len, hidden_dim,
+                                        qkv_stride, qkv_stride, qkv_stride,
+                                        num_heads, head_dim, use_qkv_fused);
+            }
         }
 
         snprintf(name_buf, sizeof(name_buf), "audio_tower.layers.%d.self_attn.o_proj.weight", layer);
@@ -4321,6 +5019,7 @@ extern "C" void encoder_attention_microbench(void *handle,
     int pv_mma_q32_k16_reg_blocks_per_sm = 0;
     int pv_mma_q32_k32_blocks_per_sm = 0;
     int pv_mma_q32_tma_blocks_per_sm = 0;
+    int fa2_blocks_per_sm = 0;
     int qk_mma_blocks_per_sm = 0;
     int sm_count = 0;
     int pipeline_ready;
@@ -4332,6 +5031,7 @@ extern "C" void encoder_attention_microbench(void *handle,
     int pv_mma_q32_k16_reg_ready;
     int pv_mma_q32_k32_ready;
     int pv_mma_q32_tma_ready;
+    int fa2_ready;
     int qk_mma_ready;
     size_t simple_smem_bytes;
     size_t pipeline_smem_bytes;
@@ -4375,6 +5075,7 @@ extern "C" void encoder_attention_microbench(void *handle,
     pv_mma_q32_k16_reg_ready = encoder_qk_mma_supported();
     pv_mma_q32_k32_ready = encoder_qk_mma_supported();
     pv_mma_q32_tma_ready = encoder_qk_mma_supported();
+    fa2_ready = encoder_qk_mma_supported();
     qk_mma_ready = encoder_qk_mma_supported();
     buf_bytes = (size_t)max_seq * (size_t)hidden_dim * sizeof(__nv_bfloat16);
     qk_buf_bytes = (size_t)num_heads * (size_t)max_seq * (size_t)max_seq * sizeof(float);
@@ -4464,6 +5165,13 @@ extern "C" void encoder_attention_microbench(void *handle,
             ENCODER_FA_Q32_TMA_THREADS,
             0));
     }
+    if (fa2_ready) {
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &fa2_blocks_per_sm,
+            encoder_flash_attention_tile_kernel_fa2,
+            ENCODER_FA_FA2_THREADS,
+            0));
+    }
     if (qk_mma_ready) {
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &qk_mma_blocks_per_sm,
@@ -4476,12 +5184,12 @@ extern "C" void encoder_attention_microbench(void *handle,
     fprintf(stderr,
             "ENCODER_ATTN_BENCH config hidden=%d heads=%d head_dim=%d warmup=%d iters=%d "
             "simple_smem=%zu pipeline_smem=%zu pipeline_ready=%d sm_count=%d "
-            "qk_mma_smem=%zu qk_mma_ready=%d mma_score_ready=%d ws_tma_ready=%d pv_mma_ready=%d pv_mma_2pass_ready=%d pv_mma_q32_ready=%d pv_mma_q32_k16_reg_ready=%d pv_mma_q32_k32_ready=%d pv_mma_q32_tma_ready=%d "
-            "occ_blocks_per_sm(simple=%d,pipeline=%d,mma_score=%d,ws_tma=%d,pv_mma=%d,pv_mma_2pass=%d,pv_mma_q32=%d,pv_mma_q32_k16_reg=%d,pv_mma_q32_k32=%d,pv_mma_q32_tma=%d,qk_mma=%d)\n",
+            "qk_mma_smem=%zu qk_mma_ready=%d mma_score_ready=%d ws_tma_ready=%d pv_mma_ready=%d pv_mma_2pass_ready=%d pv_mma_q32_ready=%d pv_mma_q32_k16_reg_ready=%d pv_mma_q32_k32_ready=%d pv_mma_q32_tma_ready=%d fa2_ready=%d "
+            "occ_blocks_per_sm(simple=%d,pipeline=%d,mma_score=%d,ws_tma=%d,pv_mma=%d,pv_mma_2pass=%d,pv_mma_q32=%d,pv_mma_q32_k16_reg=%d,pv_mma_q32_k32=%d,pv_mma_q32_tma=%d,fa2=%d,qk_mma=%d)\n",
             hidden_dim, num_heads, head_dim, warmup_iters, iters,
             simple_smem_bytes, pipeline_smem_bytes, pipeline_ready, sm_count,
-            qk_mma_smem_bytes, qk_mma_ready, mma_score_ready, ws_tma_ready, pv_mma_ready, pv_mma_2pass_ready, pv_mma_q32_ready, pv_mma_q32_k16_reg_ready, pv_mma_q32_k32_ready, pv_mma_q32_tma_ready,
-            simple_blocks_per_sm, pipeline_blocks_per_sm, mma_score_blocks_per_sm, ws_tma_blocks_per_sm, pv_mma_blocks_per_sm, pv_mma_2pass_blocks_per_sm, pv_mma_q32_blocks_per_sm, pv_mma_q32_k16_reg_blocks_per_sm, pv_mma_q32_k32_blocks_per_sm, pv_mma_q32_tma_blocks_per_sm, qk_mma_blocks_per_sm);
+            qk_mma_smem_bytes, qk_mma_ready, mma_score_ready, ws_tma_ready, pv_mma_ready, pv_mma_2pass_ready, pv_mma_q32_ready, pv_mma_q32_k16_reg_ready, pv_mma_q32_k32_ready, pv_mma_q32_tma_ready, fa2_ready,
+            simple_blocks_per_sm, pipeline_blocks_per_sm, mma_score_blocks_per_sm, ws_tma_blocks_per_sm, pv_mma_blocks_per_sm, pv_mma_2pass_blocks_per_sm, pv_mma_q32_blocks_per_sm, pv_mma_q32_k16_reg_blocks_per_sm, pv_mma_q32_k32_blocks_per_sm, pv_mma_q32_tma_blocks_per_sm, fa2_blocks_per_sm, qk_mma_blocks_per_sm);
 
     for (int idx = 0; idx < n_seq_lens; idx++) {
         int seq = seq_lens[idx];
@@ -4498,6 +5206,7 @@ extern "C" void encoder_attention_microbench(void *handle,
         float pv_mma_q32_k16_reg_ms = -1.0f;
         float pv_mma_q32_k32_ms = -1.0f;
         float pv_mma_q32_tma_ms = -1.0f;
+        float fa2_ms = -1.0f;
         float pipeline_ms = -1.0f;
         float speedup_qk_mma = 0.0f;
         float speedup_simple = 0.0f;
@@ -4509,6 +5218,7 @@ extern "C" void encoder_attention_microbench(void *handle,
         float speedup_pv_mma_q32_k16_reg = 0.0f;
         float speedup_pv_mma_q32_k32 = 0.0f;
         float speedup_pv_mma_q32_tma = 0.0f;
+        float speedup_fa2 = 0.0f;
         float speedup_pipeline = 0.0f;
 
         if (seq <= 0 || seq > max_seq) {
@@ -4724,6 +5434,27 @@ extern "C" void encoder_attention_microbench(void *handle,
             pv_mma_q32_tma_ms /= (float)iters;
         }
 
+        if (fa2_ready) {
+            for (int i = 0; i < warmup_iters; i++) {
+                rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+                (void)encoder_attention_flash_fa2_launch(q, k, v, out, seq, hidden_dim,
+                                                         hidden_dim, hidden_dim, hidden_dim,
+                                                         num_heads, head_dim);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(start));
+            for (int i = 0; i < iters; i++) {
+                rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
+                (void)encoder_attention_flash_fa2_launch(q, k, v, out, seq, hidden_dim,
+                                                         hidden_dim, hidden_dim, hidden_dim,
+                                                         num_heads, head_dim);
+            }
+            CUDA_CHECK(cudaEventRecord(stop));
+            CUDA_CHECK(cudaEventSynchronize(stop));
+            CUDA_CHECK(cudaEventElapsedTime(&fa2_ms, start, stop));
+            fa2_ms /= (float)iters;
+        }
+
         if (pipeline_ready) {
             for (int i = 0; i < warmup_iters; i++) {
                 rope_encoder(q, k, seq, num_heads, head_dim, 0.5f);
@@ -4768,6 +5499,9 @@ extern "C" void encoder_attention_microbench(void *handle,
         if (pv_mma_q32_tma_ms > 0.0f) {
             speedup_pv_mma_q32_tma = cublas_rope_ms / pv_mma_q32_tma_ms;
         }
+        if (fa2_ms > 0.0f) {
+            speedup_fa2 = cublas_rope_ms / fa2_ms;
+        }
         if (pipeline_ms > 0.0f) {
             speedup_pipeline = cublas_rope_ms / pipeline_ms;
         }
@@ -4785,6 +5519,7 @@ extern "C" void encoder_attention_microbench(void *handle,
                 "pv_mma_q32_k16_reg_ms=%.4f pv_mma_q32_k16_reg_speedup=%.3fx "
                 "pv_mma_q32_k32_ms=%.4f pv_mma_q32_k32_speedup=%.3fx "
                 "pv_mma_q32_tma_ms=%.4f pv_mma_q32_tma_speedup=%.3fx "
+                "fa2_ms=%.4f fa2_speedup=%.3fx "
                 "pipeline_ms=%.4f pipeline_speedup=%.3fx "
                 "qk_cublas_ms=%.4f qk_mma_ms=%.4f qk_mma_speedup=%.3fx\n",
                 seq, cublas_ms, cublas_rope_ms, simple_ms, speedup_simple,
@@ -4796,6 +5531,7 @@ extern "C" void encoder_attention_microbench(void *handle,
                 pv_mma_q32_k16_reg_ms, speedup_pv_mma_q32_k16_reg,
                 pv_mma_q32_k32_ms, speedup_pv_mma_q32_k32,
                 pv_mma_q32_tma_ms, speedup_pv_mma_q32_tma,
+                fa2_ms, speedup_fa2,
                 pipeline_ms, speedup_pipeline,
                 qk_cublas_ms, qk_mma_ms, speedup_qk_mma);
     }

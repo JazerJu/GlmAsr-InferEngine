@@ -26,6 +26,28 @@ static int64_t parse_json_int(const char *p, const char **end_out) {
     return neg ? -val : val;
 }
 
+static int env_int_bounded(const char *name, int default_value, int min_value, int max_value) {
+    const char *env = getenv(name);
+    long parsed;
+    char *endptr = NULL;
+
+    if (env == NULL || env[0] == '\0') {
+        return default_value;
+    }
+
+    parsed = strtol(env, &endptr, 10);
+    if (endptr == env || *endptr != '\0') {
+        return default_value;
+    }
+    if (parsed < min_value) {
+        return min_value;
+    }
+    if (parsed > max_value) {
+        return max_value;
+    }
+    return (int)parsed;
+}
+
 /* Parse nested object key:value */
 static int64_t parse_nested_int(const char *p, const char *key, const char **end_out) {
     int depth = 0;
@@ -153,7 +175,7 @@ void model_config_from_json(const char *path, ModelConfig *cfg) {
     cfg->proj_mid = 4096;
     cfg->max_audio_frames = 3000;
     cfg->pad_token_id = cfg->audio_token_id;
-    cfg->max_new_tokens = 500;
+    cfg->max_new_tokens = env_int_bounded("GLMASR_MAX_NEW_TOKENS", 500, 1, 8192);
 
     free(json);
 
