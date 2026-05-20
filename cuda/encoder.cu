@@ -1955,7 +1955,6 @@ static void encoder_forward_internal(
         const Tensor *ob = ws_get_const(ws, name_buf);
         bf16_linear(handle, d_q_buf, d_attn_out, (__nv_bfloat16 *)ow->data,
                     NULL, total_rows, hidden_dim, hidden_dim);
-
         residual_add_bias(layer_out, d_q_buf, layer_out,
                           ob ? (__nv_bfloat16 *)ob->data : NULL,
                           total_rows, hidden_dim);
@@ -1982,7 +1981,6 @@ static void encoder_forward_internal(
         const Tensor *fc2b = ws_get_const(ws, name_buf);
         bf16_linear(handle, d_q_buf, d_hidden_buf, (__nv_bfloat16 *)fc2w->data,
                     NULL, total_rows, hidden_dim, ffn_dim);
-
         residual_add_bias(layer_out, d_q_buf, layer_out,
                           fc2b ? (__nv_bfloat16 *)fc2b->data : NULL,
                           total_rows, hidden_dim);
