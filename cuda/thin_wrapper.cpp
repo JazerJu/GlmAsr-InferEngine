@@ -1,4 +1,4 @@
-// thin_wrapper.cpp — Direct call to flash::run_mha_fwd_<bfloat16_t, 64, false>
+// thin_wrapper.cpp — Direct call to flash::run_mha_fwd_<bfloat16_t, Headdim, IsCausal>
 // Bypasses torch dispatcher (~0.5µs/call vs ~190µs/call).
 //
 // Compile inside nvidia/cuda:12.9.1-devel-ubuntu20.04 (GCC 10.5.0):
@@ -7,6 +7,10 @@
 //
 // At runtime, dlsym's the run_mha_fwd symbol from vLLM's _vllm_fa2_C.abi3.so.
 // The Flash_fwd_params struct ABI must exactly match what vLLM 0.18.0 expects.
+//
+// Exports two launch paths:
+//   thin_fa2_launch_strided  — encoder FA2 (head_dim=64, MHA, non-causal)
+//   thin_fa2_gqa_launch      — decoder FA2 (head_dim=128, GQA, causal)
 
 #include <cstdint>
 #include <cstdio>
@@ -142,11 +146,14 @@ static float *ensure_lse_buf(int nheads, int seqlen) {
 
 static void *g_vllm_handle = NULL;
 using RunMhaFn = void(*)(Flash_fwd_params &, cudaStream_t);
-static RunMhaFn g_run_mha_fn = nullptr;
+static RunMhaFn g_run_mha_fn = nullptr;      // head_dim=64, non-causal (encoder)
+static RunMhaFn g_run_mha_h128_fn = nullptr;  // head_dim=128, causal (decoder)
 static int g_init = 0;
 
 static const char *SYM_HDIM64 =
     "_ZN5flash12run_mha_fwd_IN7cutlass10bfloat16_tELi64ELb0EEEvRNS_16Flash_fwd_paramsEP11CUstream_st";
+static const char *SYM_HDIM128_CAUSAL =
+    "_ZN5flash12run_mha_fwd_IN7cutlass10bfloat16_tELi128ELb1EEEvRNS_16Flash_fwd_paramsEP11CUstream_st";
 static const char *SYM_GENERIC =
     "_ZN5flash11run_mha_fwdERNS_16Flash_fwd_paramsEP11CUstream_stb";
 static const char *VLLM_SO =
@@ -163,16 +170,21 @@ static void do_init() {
         return;
     }
 
-    void *sym = dlsym(g_vllm_handle, SYM_HDIM64);
-    if (!sym) sym = dlsym(g_vllm_handle, SYM_GENERIC);
-    if (!sym) {
-        fprintf(stderr, "thin_wrapper: symbol not found\n");
+    void *sym64 = dlsym(g_vllm_handle, SYM_HDIM64);
+    if (!sym64) sym64 = dlsym(g_vllm_handle, SYM_GENERIC);
+    if (sym64) g_run_mha_fn = reinterpret_cast<RunMhaFn>(sym64);
+
+    void *sym128 = dlsym(g_vllm_handle, SYM_HDIM128_CAUSAL);
+    if (sym128) g_run_mha_h128_fn = reinterpret_cast<RunMhaFn>(sym128);
+
+    if (!g_run_mha_fn && !g_run_mha_h128_fn) {
+        fprintf(stderr, "thin_wrapper: no symbols found\n");
         dlclose(g_vllm_handle);
         g_vllm_handle = NULL;
         return;
     }
-    g_run_mha_fn = reinterpret_cast<RunMhaFn>(sym);
-    fprintf(stderr, "thin_wrapper: loaded\n");
+    fprintf(stderr, "thin_wrapper: loaded (h64=%d h128=%d)\n",
+            g_run_mha_fn ? 1 : 0, g_run_mha_h128_fn ? 1 : 0);
 }
 
 // ---- C API ----
@@ -288,12 +300,99 @@ int thin_fa2_launch(
     int *d_cu_seqlens,
     cudaStream_t stream)
 {
-    // Contiguous Q/K/V: row stride = nheads * headdim
     const int row_stride = nheads * headdim;
     return thin_fa2_launch_strided(q, k, v, out, seqlen, nheads, headdim,
                                    softmax_scale, d_cu_seqlens,
                                    row_stride, row_stride, row_stride,
                                    stream);
+}
+
+int thin_fa2_gqa_available(void) {
+    do_init();
+    return g_run_mha_h128_fn != nullptr;
+}
+
+int thin_fa2_gqa_launch(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int q_heads, int kv_heads, int headdim,
+    int q_row_stride, int k_row_stride, int v_row_stride,
+    int num_seqs,
+    int *d_cu_seqlens,
+    int is_causal,
+    cudaStream_t stream)
+{
+    do_init();
+    if (!g_run_mha_h128_fn || headdim != 128 || total_seqlen <= 0 || q_heads <= 0)
+        return -1;
+
+    float scale = 1.0f / sqrtf((float)headdim);
+    int q_ratio = q_heads / kv_heads;
+    int hidden = q_heads * headdim;
+
+    float *lse = ensure_lse_buf(q_heads, total_seqlen);
+    if (!lse) { fprintf(stderr, "thin_wrapper: lse alloc failed\n"); return -1; }
+
+    Flash_fwd_params p{};
+
+    p.q_ptr = q;  p.k_ptr = k;  p.v_ptr = v;
+    p.o_ptr = out;
+
+    p.q_row_stride = q_row_stride;
+    p.k_row_stride = k_row_stride;
+    p.v_row_stride = v_row_stride;
+    p.q_head_stride = headdim;
+    p.k_head_stride = headdim;
+    p.v_head_stride = headdim;
+    p.o_row_stride = hidden;
+    p.o_head_stride = headdim;
+
+    p.softmax_lse_ptr = lse;
+
+    p.b = num_seqs;
+    p.h = q_heads;
+    p.h_k = kv_heads;
+    p.h_h_k_ratio = q_ratio;
+    p.seqlen_q = max_seqlen;
+    p.seqlen_k = max_seqlen;
+    p.seqlen_q_rounded = round_up(max_seqlen, 128);
+    p.seqlen_k_rounded = round_up(max_seqlen, 128);
+    p.d = headdim;
+    p.d_rounded = round_up(headdim, 32);
+    p.total_q = total_seqlen;
+
+    p.scale_softmax = scale;
+    p.scale_softmax_log2 = scale * (float)M_LOG2E;
+
+    p.cu_seqlens_q = d_cu_seqlens;
+    p.cu_seqlens_k = d_cu_seqlens;
+
+    p.p_dropout = 1.0f;
+    p.p_dropout_in_uint8_t = 255;
+    p.rp_dropout = 1.0f;
+    p.scale_softmax_rp_dropout = scale;
+
+    p.window_size_left = -1;
+    p.window_size_right = is_causal ? 0 : -1;
+    p.softcap = 0.0f;
+
+    p.is_bf16 = true;
+    p.is_causal = is_causal ? true : false;
+    p.is_seqlens_k_cumulative = true;
+    p.is_rotary_interleaved = false;
+    p.num_splits = 0;
+    p.page_block_size = 1;
+    p.unpadded_lse = true;
+    p.seqlenq_ngroups_swapped = false;
+
+    g_run_mha_h128_fn(p, stream);
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "thin_wrapper gqa: %s\n", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
 }
 
 }

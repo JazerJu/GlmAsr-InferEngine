@@ -18,6 +18,16 @@ int flash_fwd_bridge_launch(
     int seq_len, int num_heads, int head_dim,
     float softmax_scale);
 
+int flash_fwd_vllm_gqa_available(void);
+int flash_fwd_vllm_gqa_launch(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int q_heads, int kv_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_row_stride,
+    int num_seqs,
+    int *d_cu_seqlens,
+    int is_causal);
+
 #ifdef __cplusplus
 }
 #endif

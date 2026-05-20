@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include "kernels.cuh"
+#include "flash_fwd_vllm.h"
 #include "../include/kv_pool.h"
 #include "../include/types.h"
 
@@ -33,7 +34,10 @@ static __nv_bfloat16 *d_dec_hidden_buf= NULL; /* [token_capacity, ffn_dim] also 
 static __nv_bfloat16 *d_dec_residual  = NULL; /* [token_capacity, hidden_dim]      */
 static __nv_bfloat16 *d_dec_gate_buf  = NULL; /* [token_capacity, ffn_dim]         */
 static __nv_bfloat16 *d_dec_up_buf    = NULL; /* [token_capacity, ffn_dim]         */
-static __nv_bfloat16 *d_dec_gate_up_packed = NULL; /* [token_capacity, 2 * ffn_dim]   */
+static __nv_bfloat16 *d_dec_gate_up_packed = NULL;
+
+static int *d_dec_cu_seqlens = NULL;
+static int  d_dec_cu_seqlens_cap = 0; /* [token_capacity, 2 * ffn_dim]   */
 static bool dec_buffers_allocated = false;
 static ScratchProfileStats decoder_scratch_stats = {};
 static DecodeKernelProfileStats decoder_decode_kernel_stats = {};
@@ -406,6 +410,8 @@ static void free_decoder_buffers()
     decoder_note_free(gate_bytes);
     cudaFree(d_dec_gate_up_packed); d_dec_gate_up_packed = NULL;
     decoder_note_free(gate_bytes * 2);
+
+    if (d_dec_cu_seqlens) { cudaFree(d_dec_cu_seqlens); d_dec_cu_seqlens = NULL; d_dec_cu_seqlens_cap = 0; }
 
     decoder_q_bytes = 0;
     decoder_kv_bytes = 0;
@@ -1213,6 +1219,26 @@ void decoder_prefill_paged_batched(
                           (size_t) total_tokens * sizeof(*d_slot_mapping),
                           cudaMemcpyHostToDevice));
 
+    int use_dec_fa2 = flash_fwd_vllm_gqa_available();
+    if (getenv("GLMASR_DECODER_FA_DISABLE")) use_dec_fa2 = 0;
+    if (use_dec_fa2) {
+        int cu_need = num_seqs + 1;
+        if (cu_need > d_dec_cu_seqlens_cap) {
+            if (d_dec_cu_seqlens) { cudaFree(d_dec_cu_seqlens); d_dec_cu_seqlens = NULL; }
+            CUDA_CHECK(cudaMalloc(&d_dec_cu_seqlens, (size_t) cu_need * sizeof(int)));
+            d_dec_cu_seqlens_cap = cu_need;
+        }
+        int *h_cu = (int *) malloc((size_t) cu_need * sizeof(int));
+        CHECK(h_cu != NULL, "Failed to allocate cu_seqlens host buffer");
+        h_cu[0] = 0;
+        for (int seq = 0; seq < num_seqs; seq++) h_cu[seq + 1] = h_cu[seq] + seq_lens[seq];
+        CUDA_CHECK(cudaMemcpy(d_dec_cu_seqlens, h_cu, (size_t) cu_need * sizeof(int),
+                               cudaMemcpyHostToDevice));
+        free(h_cu);
+        fprintf(stderr, "decoder FA2: enabled (seqs=%d tokens=%d max_seq=%d)\n",
+                num_seqs, total_tokens, max_seq_len);
+    }
+
     for (int layer = 0; layer < num_layers; layer++) {
         int n_hidden = total_tokens * hidden_dim;
 
@@ -1272,23 +1298,47 @@ void decoder_prefill_paged_batched(
             CUDA_CHECK(cudaEventRecord(phase_start));
         }
 
-        for (int seq = 0; seq < num_seqs; seq++) {
-            int seq_len = seq_lens[seq];
-            int seq_offset = seq_offsets[seq];
-            __nv_bfloat16 *q_seq = d_dec_hidden_buf + (size_t) seq_offset * hidden_dim;
-            __nv_bfloat16 *k_seq = d_dec_k_buf + (size_t) seq_offset * kv_hidden;
-            __nv_bfloat16 *v_seq = d_dec_v_buf + (size_t) seq_offset * kv_hidden;
-            __nv_bfloat16 *attn_seq_out = d_dec_attn_out + (size_t) seq_offset * hidden_dim;
-            int total_q = seq_len * num_heads * head_dim;
+        if (use_dec_fa2) {
+            for (int seq = 0; seq < num_seqs; seq++) {
+                int seq_len = seq_lens[seq];
+                int seq_offset = seq_offsets[seq];
+                __nv_bfloat16 *q_seq = d_dec_hidden_buf + (size_t) seq_offset * hidden_dim;
+                __nv_bfloat16 *k_seq = d_dec_k_buf + (size_t) seq_offset * kv_hidden;
+                rope_decoder(q_seq, NULL, 0, seq_len, num_heads, 0, head_dim);
+                rope_decoder(NULL, k_seq, 0, seq_len, 0, num_kv_heads, head_dim);
+            }
+            int fa2_ok = flash_fwd_vllm_gqa_launch(
+                (void *) d_dec_hidden_buf, (void *) d_dec_k_buf,
+                (void *) d_dec_v_buf, (void *) d_dec_attn_out,
+                total_tokens, max_seq_len,
+                num_heads, num_kv_heads, head_dim,
+                hidden_dim, kv_hidden, kv_hidden,
+                num_seqs,
+                d_dec_cu_seqlens, 1);
+            if (!fa2_ok) {
+                fprintf(stderr, "decoder FA2 launch failed, falling back\n");
+                use_dec_fa2 = 0;
+            }
+        }
+        if (!use_dec_fa2) {
+            for (int seq = 0; seq < num_seqs; seq++) {
+                int seq_len = seq_lens[seq];
+                int seq_offset = seq_offsets[seq];
+                __nv_bfloat16 *q_seq = d_dec_hidden_buf + (size_t) seq_offset * hidden_dim;
+                __nv_bfloat16 *k_seq = d_dec_k_buf + (size_t) seq_offset * kv_hidden;
+                __nv_bfloat16 *v_seq = d_dec_v_buf + (size_t) seq_offset * kv_hidden;
+                __nv_bfloat16 *attn_seq_out = d_dec_attn_out + (size_t) seq_offset * hidden_dim;
+                int total_q = seq_len * num_heads * head_dim;
 
-            rope_transpose_q_kernel<<<(total_q + 255) / 256, 256>>>(
-                d_dec_q_buf, q_seq, 0, seq_len, num_heads, head_dim);
-            CUDA_CHECK(cudaGetLastError());
-            rope_decoder(NULL, k_seq, 0, seq_len, 0, num_kv_heads, head_dim);
+                rope_transpose_q_kernel<<<(total_q + 255) / 256, 256>>>(
+                    d_dec_q_buf, q_seq, 0, seq_len, num_heads, head_dim);
+                CUDA_CHECK(cudaGetLastError());
+                rope_decoder(NULL, k_seq, 0, seq_len, 0, num_kv_heads, head_dim);
 
-            gqa_attention(handle, d_dec_q_buf, k_seq, v_seq, attn_seq_out,
-                          seq_len, seq_len, num_heads, num_kv_heads, head_dim,
-                          true, 0);
+                gqa_attention(handle, d_dec_q_buf, k_seq, v_seq, attn_seq_out,
+                              seq_len, seq_len, num_heads, num_kv_heads, head_dim,
+                              true, 0);
+            }
         }
         {
             __nv_bfloat16 *k_base = NULL;

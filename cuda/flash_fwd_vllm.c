@@ -13,6 +13,8 @@ typedef int (*flash_fwd_bridge_fn)(void*, void*, void*, void*, int, int, int, fl
 typedef int (*flash_fwd_strided_fn)(void*, void*, void*, void*, int, int, int, float, int, int, int, CUstream);
 typedef int (*thin_avail_fn)(void);
 typedef int (*thin_launch_strided_fn)(void*, void*, void*, void*, int, int, int, float, int*, int, int, int, CUstream);
+typedef int (*thin_gqa_avail_fn)(void);
+typedef int (*thin_gqa_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, int, int, int*, int, CUstream);
 
 static void *g_vllm_handle = NULL;
 static void *g_bridge_handle = NULL;
@@ -20,6 +22,8 @@ static flash_fwd_bridge_fn g_bridge_fn = NULL;
 static flash_fwd_strided_fn g_strided_fn = NULL;
 static thin_avail_fn g_thin_avail = NULL;
 static thin_launch_strided_fn g_thin_launch = NULL;
+static thin_gqa_avail_fn g_thin_gqa_avail = NULL;
+static thin_gqa_launch_fn g_thin_gqa_launch = NULL;
 static int g_init_done = 0;
 
 static int *g_cu_seqlens = NULL;
@@ -50,12 +54,15 @@ static void fa2_init(void) {
     if (th) {
         g_thin_avail = (thin_avail_fn)dlsym(th, "thin_wrapper_available");
         g_thin_launch = (thin_launch_strided_fn)dlsym(th, "thin_fa2_launch_strided");
+        g_thin_gqa_avail = (thin_gqa_avail_fn)dlsym(th, "thin_fa2_gqa_available");
+        g_thin_gqa_launch = (thin_gqa_launch_fn)dlsym(th, "thin_fa2_gqa_launch");
         if (g_thin_avail && g_thin_avail()) {
-            fprintf(stderr, "FA2 thin: loaded\n");
+            fprintf(stderr, "FA2 thin: loaded (gqa=%d)\n", g_thin_gqa_avail ? g_thin_gqa_avail() : 0);
             return;
         }
         fprintf(stderr, "FA2 thin: not available, falling back to bridge\n");
         dlclose(th); g_thin_avail = NULL; g_thin_launch = NULL;
+        g_thin_gqa_avail = NULL; g_thin_gqa_launch = NULL;
     }
 
     const char *bp = "build/libflash_fwd_bridge.so";
@@ -116,4 +123,27 @@ int flash_fwd_vllm_launch(void *q, void *k, void *v, void *out, int seqlen, int 
     cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { fprintf(stderr,"FA2: post-launch: %s\n",cudaGetErrorString(e)); return 0; }
     return 1;
+}
+
+int flash_fwd_vllm_gqa_available(void) {
+    fa2_init();
+    return (g_thin_gqa_avail && g_thin_gqa_avail()) ? 1 : 0;
+}
+
+int flash_fwd_vllm_gqa_launch(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int q_heads, int kv_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_row_stride,
+    int num_seqs,
+    int *d_cu_seqlens,
+    int is_causal)
+{
+    fa2_init();
+    if (!g_thin_gqa_launch) return 0;
+    int rc = g_thin_gqa_launch(q, k, v, out, total_seqlen, max_seqlen,
+                               q_heads, kv_heads, head_dim,
+                               q_row_stride, k_row_stride, v_row_stride,
+                               num_seqs, d_cu_seqlens, is_causal, (CUstream)0);
+    return (rc == 0) ? 1 : 0;
 }
