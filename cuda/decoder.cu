@@ -1299,14 +1299,11 @@ void decoder_prefill_paged_batched(
         }
 
         if (use_dec_fa2) {
-            for (int seq = 0; seq < num_seqs; seq++) {
-                int seq_len = seq_lens[seq];
-                int seq_offset = seq_offsets[seq];
-                __nv_bfloat16 *q_seq = d_dec_hidden_buf + (size_t) seq_offset * hidden_dim;
-                __nv_bfloat16 *k_seq = d_dec_k_buf + (size_t) seq_offset * kv_hidden;
-                rope_decoder(q_seq, NULL, 0, seq_len, num_heads, 0, head_dim);
-                rope_decoder(NULL, k_seq, 0, seq_len, 0, num_kv_heads, head_dim);
-            }
+            /* Batched RoPE: one launch for Q, one for K (vs 2*num_seqs per layer) */
+            rope_decoder_batched(d_dec_hidden_buf, d_dec_cu_seqlens,
+                                 num_seqs, max_seq_len, num_heads, head_dim);
+            rope_decoder_batched(d_dec_k_buf, d_dec_cu_seqlens,
+                                 num_seqs, max_seq_len, num_kv_heads, head_dim);
             int fa2_ok = flash_fwd_vllm_gqa_launch(
                 (void *) d_dec_hidden_buf, (void *) d_dec_k_buf,
                 (void *) d_dec_v_buf, (void *) d_dec_attn_out,

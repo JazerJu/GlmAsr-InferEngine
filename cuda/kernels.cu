@@ -569,6 +569,11 @@ static void dec_rope_ensure_table(int max_pos) {
     d_dec_rope_cap = max_pos;
 }
 
+/* Batched varlen decoder RoPE — 3D grid, no reverse-map.
+ * Grid: (n_heads, max_seq_len, num_seqs) — each thread checks if it's
+ * within its sequence's actual length (via cu_seqlens).
+ * Much simpler than flat-idx reverse-map, and the idle threads for
+ * short sequences are negligible vs 14K kernel launches saved. */
 __global__ void __launch_bounds__(128)
 rope_decoder_batched_kernel(__nv_bfloat16 *buf,
                             const float * __restrict__ cos_table,
@@ -578,41 +583,26 @@ rope_decoder_batched_kernel(__nv_bfloat16 *buf,
                             int n_heads,
                             int head_dim,
                             int half_dim) {
-    /* Each thread handles one (seq, head, dim_half) triplet */
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = 0;
-    for (int s = 0; s < num_seqs; s++) {
-        int slen = cu_seqlens[s + 1] - cu_seqlens[s];
-        total += slen * n_heads * half_dim;
-    }
-    if (idx >= total) return;
+    int d       = threadIdx.x;                  /* 0 .. half_dim-1 */
+    int head    = blockIdx.x;
+    int t_in_seq = blockIdx.y;
+    int seq     = blockIdx.z;
 
-    /* Reverse-map idx to (seq, token_in_seq, head, dim) */
-    int accumulated = 0;
-    int seq = 0, token_in_seq = 0, head = 0, d = 0;
-    for (int s = 0; s < num_seqs; s++) {
-        int slen = cu_seqlens[s + 1] - cu_seqlens[s];
-        int seq_work = slen * n_heads * half_dim;
-        if (idx < accumulated + seq_work) {
-            seq = s;
-            int local = idx - accumulated;
-            d = local % half_dim;
-            local /= half_dim;
-            head = local % n_heads;
-            token_in_seq = local / n_heads;
-            break;
-        }
-        accumulated += seq_work;
-    }
+    if (seq >= num_seqs || head >= n_heads || d >= half_dim) return;
 
-    float c = cos_table[token_in_seq * half_dim + d];
-    float s_val = sin_table[token_in_seq * half_dim + d];
+    int seq_start = cu_seqlens[seq];
+    int seq_end   = cu_seqlens[seq + 1];
+    int slen = seq_end - seq_start;
+    if (t_in_seq >= slen) return;
 
-    int offset = cu_seqlens[seq] + token_in_seq;
+    float c = cos_table[t_in_seq * half_dim + d];
+    float s_val = sin_table[t_in_seq * half_dim + d];
+
+    int offset = seq_start + t_in_seq;
     __nv_bfloat16 *ptr = buf + (size_t)offset * n_heads * head_dim + head * head_dim;
     float v0 = __bfloat162float(ptr[d]);
     float v1 = __bfloat162float(ptr[d + half_dim]);
-    ptr[d]           = __float2bfloat16(v0 * c - v1 * s_val);
+    ptr[d]            = __float2bfloat16(v0 * c - v1 * s_val);
     ptr[d + half_dim] = __float2bfloat16(v0 * s_val + v1 * c);
 }
 
@@ -626,14 +616,8 @@ void rope_decoder_batched(__nv_bfloat16 *buf,
     int half_dim = head_dim / 2;
     dec_rope_ensure_table(max_seq_len + 1);
 
-    int total = 0;
-    for (int s = 0; s < num_seqs; s++) {
-        total += (cu_seqlens[s + 1] - cu_seqlens[s]) * n_heads * half_dim;
-    }
-    if (total <= 0) return;
-
-    int block = 128;
-    int grid = (total + block - 1) / block;
+    dim3 block(half_dim);
+    dim3 grid(n_heads, max_seq_len, num_seqs);
     rope_decoder_batched_kernel<<<grid, block>>>(
         buf, d_dec_rope_cos, d_dec_rope_sin, cu_seqlens,
         num_seqs, n_heads, head_dim, half_dim);
