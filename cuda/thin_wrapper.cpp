@@ -312,6 +312,87 @@ int thin_fa2_gqa_available(void) {
     return g_run_mha_h128_fn != nullptr;
 }
 
+int thin_fa2_varlen_launch(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int nheads, int headdim,
+    int q_row_stride, int k_row_stride, int v_row_stride,
+    int num_seqs,
+    int *d_cu_seqlens,
+    cudaStream_t stream)
+{
+    do_init();
+    if (!g_run_mha_fn || headdim != 64 || total_seqlen <= 0 || nheads <= 0)
+        return -1;
+
+    float scale = 1.0f / sqrtf((float)headdim);
+    int hidden = nheads * headdim;
+
+    float *lse = ensure_lse_buf(nheads, total_seqlen);
+    if (!lse) { fprintf(stderr, "thin_wrapper: lse alloc failed\n"); return -1; }
+
+    Flash_fwd_params p{};
+
+    p.q_ptr = q;  p.k_ptr = k;  p.v_ptr = v;
+    p.o_ptr = out;
+
+    p.q_row_stride = q_row_stride;
+    p.k_row_stride = k_row_stride;
+    p.v_row_stride = v_row_stride;
+    p.q_head_stride = headdim;
+    p.k_head_stride = headdim;
+    p.v_head_stride = headdim;
+    p.o_row_stride = hidden;
+    p.o_head_stride = headdim;
+
+    p.softmax_lse_ptr = lse;
+
+    p.b = num_seqs;
+    p.h = nheads;
+    p.h_k = nheads;
+    p.h_h_k_ratio = 1;
+    p.seqlen_q = max_seqlen;
+    p.seqlen_k = max_seqlen;
+    p.seqlen_q_rounded = round_up(max_seqlen, 128);
+    p.seqlen_k_rounded = round_up(max_seqlen, 128);
+    p.d = headdim;
+    p.d_rounded = headdim;
+    p.total_q = total_seqlen;
+
+    p.scale_softmax = scale;
+    p.scale_softmax_log2 = scale * (float)M_LOG2E;
+
+    p.cu_seqlens_q = d_cu_seqlens;
+    p.cu_seqlens_k = d_cu_seqlens;
+
+    p.p_dropout = 1.0f;
+    p.p_dropout_in_uint8_t = 255;
+    p.rp_dropout = 1.0f;
+    p.scale_softmax_rp_dropout = scale;
+
+    p.window_size_left = -1;
+    p.window_size_right = -1;
+    p.softcap = 0.0f;
+
+    p.is_bf16 = true;
+    p.is_causal = false;
+    p.is_seqlens_k_cumulative = true;
+    p.is_rotary_interleaved = false;
+    p.num_splits = 0;
+    p.page_block_size = 1;
+    p.unpadded_lse = true;
+    p.seqlenq_ngroups_swapped = false;
+
+    g_run_mha_fn(p, stream);
+
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        fprintf(stderr, "thin_wrapper varlen: %s\n", cudaGetErrorString(err));
+        return -1;
+    }
+    return 0;
+}
+
 int thin_fa2_gqa_launch(
     void *q, void *k, void *v, void *out,
     int total_seqlen, int max_seqlen,

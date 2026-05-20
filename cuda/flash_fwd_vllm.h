@@ -28,6 +28,14 @@ int flash_fwd_vllm_gqa_launch(
     int *d_cu_seqlens,
     int is_causal);
 
+int flash_fwd_vllm_launch_varlen(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int num_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_stride,
+    int num_seqs,
+    int *d_cu_seqlens);
+
 #ifdef __cplusplus
 }
 #endif

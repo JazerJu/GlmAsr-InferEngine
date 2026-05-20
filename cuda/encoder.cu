@@ -33,6 +33,8 @@ static __nv_bfloat16 *d_hidden_buf = NULL;
 static int *d_encoder_seq_lens = NULL;
 static int *d_encoder_seq_offsets = NULL;
 static int *d_encoder_row_pos = NULL;
+static int *d_encoder_cu_seqlens = NULL;
+static int  d_encoder_cu_seqlens_cap = 0;
 static float *d_softmax_max = NULL;
 static float *d_softmax_sum = NULL;
 static bool buffers_allocated = false;
@@ -1916,6 +1918,9 @@ static void encoder_forward_internal(
         int use_batched_fa = encoder_fa_mma_batched_enabled() &&
                              encoder_fa_pv_mma_q32_k32_enabled() &&
                              num_seqs > 1;
+        int use_batched_fa2 = !use_batched_fa && num_seqs > 1 &&
+                              encoder_fa_vllm_enabled() &&
+                              flash_fwd_vllm_available();
         if (use_batched_fa) {
             __nv_bfloat16 *q_base = use_qkv_fused ? d_qkv_buf : d_q_buf;
             __nv_bfloat16 *k_base = use_qkv_fused ? d_qkv_buf + hidden_dim : d_k_buf;
@@ -1926,7 +1931,38 @@ static void encoder_forward_internal(
                                             num_seqs, max_seq_len, hidden_dim,
                                             qkv_stride, qkv_stride, qkv_stride,
                                             num_heads, head_dim, use_qkv_fused);
-        } else {
+        } else if (use_batched_fa2) {
+            __nv_bfloat16 *q_base = use_qkv_fused ? d_qkv_buf : d_q_buf;
+            __nv_bfloat16 *k_base = use_qkv_fused ? d_qkv_buf + hidden_dim : d_k_buf;
+            __nv_bfloat16 *v_base = use_qkv_fused ? d_qkv_buf + 2 * hidden_dim : d_v_buf;
+            int qkv_stride = use_qkv_fused ? 3 * hidden_dim : hidden_dim;
+            if (!use_qkv_fused) {
+                encoder_rope_batched_strided(q_base, k_base,
+                                             total_rows, num_heads, head_dim,
+                                             qkv_stride, qkv_stride);
+            }
+            int cu_need = num_seqs + 1;
+            if (cu_need > d_encoder_cu_seqlens_cap) {
+                if (d_encoder_cu_seqlens) { cudaFree(d_encoder_cu_seqlens); d_encoder_cu_seqlens = NULL; }
+                CUDA_CHECK(cudaMalloc(&d_encoder_cu_seqlens, (size_t)cu_need * sizeof(int)));
+                d_encoder_cu_seqlens_cap = cu_need;
+            }
+            CUDA_CHECK(cudaMemcpy(d_encoder_cu_seqlens, seq_offsets,
+                                  (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
+            int total_tokens_val = seq_offsets[num_seqs - 1] + seq_lens[num_seqs - 1];
+            CUDA_CHECK(cudaMemcpy(d_encoder_cu_seqlens + num_seqs, &total_tokens_val,
+                                  sizeof(int), cudaMemcpyHostToDevice));
+
+            int fa2_ok = flash_fwd_vllm_launch_varlen(
+                (void *)q_base, (void *)k_base, (void *)v_base, (void *)d_attn_out,
+                total_rows, max_seq_len, num_heads, head_dim,
+                qkv_stride, qkv_stride, qkv_stride,
+                num_seqs, d_encoder_cu_seqlens);
+            if (!fa2_ok) {
+                use_batched_fa2 = 0;
+            }
+        }
+        if (!use_batched_fa && !use_batched_fa2) {
             for (int seq_idx = 0; seq_idx < num_seqs; seq_idx++) {
                 int seq_len = seq_lens[seq_idx];
                 int seq_offset = seq_offsets[seq_idx];

@@ -15,6 +15,7 @@ typedef int (*thin_avail_fn)(void);
 typedef int (*thin_launch_strided_fn)(void*, void*, void*, void*, int, int, int, float, int*, int, int, int, CUstream);
 typedef int (*thin_gqa_avail_fn)(void);
 typedef int (*thin_gqa_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, int, int, int*, int, CUstream);
+typedef int (*thin_varlen_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, int, int*, CUstream);
 
 static void *g_vllm_handle = NULL;
 static void *g_bridge_handle = NULL;
@@ -24,6 +25,7 @@ static thin_avail_fn g_thin_avail = NULL;
 static thin_launch_strided_fn g_thin_launch = NULL;
 static thin_gqa_avail_fn g_thin_gqa_avail = NULL;
 static thin_gqa_launch_fn g_thin_gqa_launch = NULL;
+static thin_varlen_launch_fn g_thin_varlen_launch = NULL;
 static int g_init_done = 0;
 
 static int *g_cu_seqlens = NULL;
@@ -56,6 +58,7 @@ static void fa2_init(void) {
         g_thin_launch = (thin_launch_strided_fn)dlsym(th, "thin_fa2_launch_strided");
         g_thin_gqa_avail = (thin_gqa_avail_fn)dlsym(th, "thin_fa2_gqa_available");
         g_thin_gqa_launch = (thin_gqa_launch_fn)dlsym(th, "thin_fa2_gqa_launch");
+        g_thin_varlen_launch = (thin_varlen_launch_fn)dlsym(th, "thin_fa2_varlen_launch");
         if (g_thin_avail && g_thin_avail()) {
             fprintf(stderr, "FA2 thin: loaded (gqa=%d)\n", g_thin_gqa_avail ? g_thin_gqa_avail() : 0);
             return;
@@ -145,5 +148,22 @@ int flash_fwd_vllm_gqa_launch(
                                q_heads, kv_heads, head_dim,
                                q_row_stride, k_row_stride, v_row_stride,
                                num_seqs, d_cu_seqlens, is_causal, (CUstream)0);
+    return (rc == 0) ? 1 : 0;
+}
+
+int flash_fwd_vllm_launch_varlen(
+    void *q, void *k, void *v, void *out,
+    int total_seqlen, int max_seqlen,
+    int num_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_row_stride,
+    int num_seqs,
+    int *d_cu_seqlens)
+{
+    fa2_init();
+    if (!g_thin_varlen_launch) return 0;
+    int rc = g_thin_varlen_launch(q, k, v, out, total_seqlen, max_seqlen,
+                                  num_heads, head_dim,
+                                  q_row_stride, k_row_stride, v_row_stride,
+                                  num_seqs, d_cu_seqlens, (CUstream)0);
     return (rc == 0) ? 1 : 0;
 }
