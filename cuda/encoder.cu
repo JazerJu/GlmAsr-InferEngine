@@ -35,6 +35,9 @@ static int *d_encoder_seq_offsets = NULL;
 static int *d_encoder_row_pos = NULL;
 static int *d_encoder_cu_seqlens = NULL;
 static int  d_encoder_cu_seqlens_cap = 0;
+static float *d_enc_rope_cos = NULL;
+static float *d_enc_rope_sin = NULL;
+static int    d_enc_rope_table_cap = 0;
 static float *d_softmax_max = NULL;
 static float *d_softmax_sum = NULL;
 static bool buffers_allocated = false;
@@ -1547,6 +1550,114 @@ static void encoder_rope_maybe_strided(__nv_bfloat16 *q,
     CUDA_CHECK(cudaGetLastError());
 }
 
+/* ---------------------------------------------------------------------------
+ * Optimized encoder RoPE: pre-computed cos/sin table + vectorized kernel
+ * Encoder: head_dim=64, partial_rotary_dim=32, half_rot=16
+ * Standard RoPE base=10000, inv_freq[i] = 10000^(-i/16)
+ * cos/sin table shape: [max_pos, 16] = max_pos * 16 * 4 bytes
+ * For max_pos=1500: 96KB — tiny, fits in L2 cache
+ * --------------------------------------------------------------------------- */
+
+#define ENC_ROPE_HALF_DIM 16  /* head_dim(64) * partial_factor(0.5) / 2 */
+
+static void encoder_rope_ensure_table(int max_pos) {
+    if (max_pos <= d_enc_rope_table_cap) return;
+    if (d_enc_rope_cos) { cudaFree(d_enc_rope_cos); }
+    if (d_enc_rope_sin) { cudaFree(d_enc_rope_sin); }
+    int size = max_pos * ENC_ROPE_HALF_DIM;
+    CUDA_CHECK(cudaMalloc(&d_enc_rope_cos, (size_t)size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_enc_rope_sin, (size_t)size * sizeof(float)));
+    /* Compute on host, upload */
+    float *h_cos = (float *)malloc((size_t)size * sizeof(float));
+    float *h_sin = (float *)malloc((size_t)size * sizeof(float));
+    for (int pos = 0; pos < max_pos; pos++) {
+        for (int d = 0; d < ENC_ROPE_HALF_DIM; d++) {
+            float inv_freq = powf(10000.0f, -(2.0f * d) / 32.0f);
+            float theta = pos * inv_freq;
+            h_cos[pos * ENC_ROPE_HALF_DIM + d] = cosf(theta);
+            h_sin[pos * ENC_ROPE_HALF_DIM + d] = sinf(theta);
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_enc_rope_cos, h_cos,
+                           (size_t)size * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_enc_rope_sin, h_sin,
+                           (size_t)size * sizeof(float), cudaMemcpyHostToDevice));
+    free(h_cos);
+    free(h_sin);
+    d_enc_rope_table_cap = max_pos;
+}
+
+/* Optimized kernel: 128 threads/block, each thread handles 1 (head, row, dim_half) element
+ * Processes Q and K simultaneously. Uses pre-computed cos/sin table.
+ * Grid: (total_rows * num_heads, 1, 1)  Block: (128, 1, 1)
+ * Each block processes one (row, head) pair across up to 16 half-dim elements */
+__global__ void __launch_bounds__(128)
+encoder_rope_fast_kernel(__nv_bfloat16 *q,
+                         __nv_bfloat16 *k,
+                         const float * __restrict__ cos_table,
+                         const float * __restrict__ sin_table,
+                         const int * __restrict__ row_pos,
+                         int total_elements,  /* total_rows * num_heads */
+                         int head_dim,
+                         int rot_half,        /* 16 */
+                         int q_stride,
+                         int k_stride,
+                         int num_heads) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_elements * rot_half) return;
+
+    int d = idx % rot_half;             /* dim half index 0..15 */
+    int rh = idx / rot_half;            /* (row * num_heads + head) */
+    int head = rh % num_heads;
+    int row  = rh / num_heads;
+
+    int pos = row_pos[row];
+    float c = cos_table[pos * rot_half + d];
+    float s = sin_table[pos * rot_half + d];
+
+    if (q != NULL) {
+        __nv_bfloat16 *q_ptr = q + (size_t)row * q_stride + head * head_dim;
+        float q0 = __bfloat162float(q_ptr[d]);
+        float q1 = __bfloat162float(q_ptr[d + rot_half]);
+        q_ptr[d]              = __float2bfloat16(q0 * c - q1 * s);
+        q_ptr[d + rot_half]   = __float2bfloat16(q1 * c + q0 * s);
+    }
+
+    if (k != NULL) {
+        __nv_bfloat16 *k_ptr = k + (size_t)row * k_stride + head * head_dim;
+        float k0 = __bfloat162float(k_ptr[d]);
+        float k1 = __bfloat162float(k_ptr[d + rot_half]);
+        k_ptr[d]              = __float2bfloat16(k0 * c - k1 * s);
+        k_ptr[d + rot_half]   = __float2bfloat16(k1 * c + k0 * s);
+    }
+}
+
+static void encoder_rope_fast(__nv_bfloat16 *q,
+                              __nv_bfloat16 *k,
+                              int total_rows,
+                              int num_heads,
+                              int head_dim,
+                              int q_stride,
+                              int k_stride) {
+    if (total_rows <= 0) return;
+
+    /* Ensure cos/sin table covers max possible position */
+    /* row_pos values are 0..seq_len-1, max ~3000 for 30s audio */
+    encoder_rope_ensure_table(3072);
+
+    int rot_half = ENC_ROPE_HALF_DIM;  /* 16 */
+    int total_elements = total_rows * num_heads;
+    int total_work = total_elements * rot_half;
+    int block = 128;
+    int grid = (total_work + block - 1) / block;
+
+    encoder_rope_fast_kernel<<<grid, block>>>(
+        q, k, d_enc_rope_cos, d_enc_rope_sin, d_encoder_row_pos,
+        total_elements, head_dim, rot_half,
+        q_stride, k_stride, num_heads);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 __global__ void encoder_fill_row_positions_kernel(const int *seq_lens,
                                                   const int *seq_offsets,
                                                   int *row_pos,
@@ -1757,7 +1868,7 @@ static void encoder_attention_slice_batched(cublasHandle_t handle,
     if (!encoder_qk_mma_supported()) return;
 
     if (!inputs_rope_applied) {
-        encoder_rope_batched_strided(q_base, k_base,
+        encoder_rope_fast(q_base, k_base,
                                      max_seq_len * num_seqs,
                                      num_heads, head_dim, q_stride, k_stride);
     }
@@ -1891,7 +2002,7 @@ static void encoder_forward_internal(
         if (use_qkv_fused) {
             bf16_linear(handle, d_qkv_buf, d_attn_out, d_encoder_qkv_fused_w[layer],
                         d_encoder_qkv_fused_b[layer], total_rows, 3 * hidden_dim, hidden_dim);
-            encoder_rope_batched_strided(d_qkv_buf, d_qkv_buf + hidden_dim,
+            encoder_rope_fast(d_qkv_buf, d_qkv_buf + hidden_dim,
                                          total_rows, num_heads, head_dim,
                                          3 * hidden_dim, 3 * hidden_dim);
         } else {
@@ -1937,7 +2048,7 @@ static void encoder_forward_internal(
             __nv_bfloat16 *v_base = use_qkv_fused ? d_qkv_buf + 2 * hidden_dim : d_v_buf;
             int qkv_stride = use_qkv_fused ? 3 * hidden_dim : hidden_dim;
             if (!use_qkv_fused) {
-                encoder_rope_batched_strided(q_base, k_base,
+        encoder_rope_fast(q_base, k_base,
                                              total_rows, num_heads, head_dim,
                                              qkv_stride, qkv_stride);
             }

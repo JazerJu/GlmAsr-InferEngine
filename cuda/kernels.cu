@@ -516,22 +516,128 @@ __global__ void rope_generic_kernel(
     head_ptr[dim_idx + half_dim] = __float2bfloat16(v0 * sin_t + v1 * cos_t);
 }
 
-void rope_decoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
-                 int pos_offset, int seq_len,
-                 int q_heads, int kv_heads, int head_dim) {
+ void rope_decoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
+                  int pos_offset, int seq_len,
+                  int q_heads, int kv_heads, int head_dim) {
+     int half_dim = head_dim / 2;
+     if (q != NULL) {
+         dim3 block(half_dim);
+         dim3 grid(q_heads, seq_len);
+         rope_generic_kernel<<<grid, block>>>(q, pos_offset, seq_len, q_heads, head_dim);
+         CUDA_CHECK(cudaGetLastError());
+     }
+     if (k != NULL) {
+         dim3 block(half_dim);
+         dim3 grid(kv_heads, seq_len);
+         rope_generic_kernel<<<grid, block>>>(k, pos_offset, seq_len, kv_heads, head_dim);
+         CUDA_CHECK(cudaGetLastError());
+     }
+ }
+
+/* Batched varlen decoder RoPE — single kernel launch for all sequences.
+ * Replaces per-sequence rope_decoder loop in prefill path.
+ * Uses pre-computed cos/sin table (pos_offset=0, decoder head_dim=128).
+ * Layout: buf[token_offset * n_heads * head_dim + head * head_dim + dim]
+ * cu_seqlens: [num_seqs+1], cu_seqlens[0]=0, cu_seqlens[s]=sum(seq_lens[0..s-1])
+ */
+static float *d_dec_rope_cos = NULL;
+static float *d_dec_rope_sin = NULL;
+static int    d_dec_rope_cap = 0;
+
+#define DEC_ROPE_HALF_DIM 64  /* head_dim(128) / 2 */
+
+static void dec_rope_ensure_table(int max_pos) {
+    if (max_pos <= d_dec_rope_cap) return;
+    if (d_dec_rope_cos) cudaFree(d_dec_rope_cos);
+    if (d_dec_rope_sin) cudaFree(d_dec_rope_sin);
+    int size = max_pos * DEC_ROPE_HALF_DIM;
+    CUDA_CHECK(cudaMalloc(&d_dec_rope_cos, (size_t)size * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_dec_rope_sin, (size_t)size * sizeof(float)));
+    float *h_cos = (float *)malloc((size_t)size * sizeof(float));
+    float *h_sin = (float *)malloc((size_t)size * sizeof(float));
+    for (int pos = 0; pos < max_pos; pos++) {
+        for (int d = 0; d < DEC_ROPE_HALF_DIM; d++) {
+            float inv_freq = 1.0f / powf(10000.0f, (2.0f * d) / 128.0f);
+            float theta = pos * inv_freq;
+            h_cos[pos * DEC_ROPE_HALF_DIM + d] = cosf(theta);
+            h_sin[pos * DEC_ROPE_HALF_DIM + d] = sinf(theta);
+        }
+    }
+    CUDA_CHECK(cudaMemcpy(d_dec_rope_cos, h_cos, (size_t)size * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_dec_rope_sin, h_sin, (size_t)size * sizeof(float), cudaMemcpyHostToDevice));
+    free(h_cos); free(h_sin);
+    d_dec_rope_cap = max_pos;
+}
+
+__global__ void __launch_bounds__(128)
+rope_decoder_batched_kernel(__nv_bfloat16 *buf,
+                            const float * __restrict__ cos_table,
+                            const float * __restrict__ sin_table,
+                            const int * __restrict__ cu_seqlens,
+                            int num_seqs,
+                            int n_heads,
+                            int head_dim,
+                            int half_dim) {
+    /* Each thread handles one (seq, head, dim_half) triplet */
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = 0;
+    for (int s = 0; s < num_seqs; s++) {
+        int slen = cu_seqlens[s + 1] - cu_seqlens[s];
+        total += slen * n_heads * half_dim;
+    }
+    if (idx >= total) return;
+
+    /* Reverse-map idx to (seq, token_in_seq, head, dim) */
+    int accumulated = 0;
+    int seq = 0, token_in_seq = 0, head = 0, d = 0;
+    for (int s = 0; s < num_seqs; s++) {
+        int slen = cu_seqlens[s + 1] - cu_seqlens[s];
+        int seq_work = slen * n_heads * half_dim;
+        if (idx < accumulated + seq_work) {
+            seq = s;
+            int local = idx - accumulated;
+            d = local % half_dim;
+            local /= half_dim;
+            head = local % n_heads;
+            token_in_seq = local / n_heads;
+            break;
+        }
+        accumulated += seq_work;
+    }
+
+    float c = cos_table[token_in_seq * half_dim + d];
+    float s_val = sin_table[token_in_seq * half_dim + d];
+
+    int offset = cu_seqlens[seq] + token_in_seq;
+    __nv_bfloat16 *ptr = buf + (size_t)offset * n_heads * head_dim + head * head_dim;
+    float v0 = __bfloat162float(ptr[d]);
+    float v1 = __bfloat162float(ptr[d + half_dim]);
+    ptr[d]           = __float2bfloat16(v0 * c - v1 * s_val);
+    ptr[d + half_dim] = __float2bfloat16(v0 * s_val + v1 * c);
+}
+
+void rope_decoder_batched(__nv_bfloat16 *buf,
+                          const int *cu_seqlens,
+                          int num_seqs,
+                          int max_seq_len,
+                          int n_heads,
+                          int head_dim) {
+    if (num_seqs <= 0 || max_seq_len <= 0) return;
     int half_dim = head_dim / 2;
-    if (q != NULL) {
-        dim3 block(half_dim);
-        dim3 grid(q_heads, seq_len);
-        rope_generic_kernel<<<grid, block>>>(q, pos_offset, seq_len, q_heads, head_dim);
-        CUDA_CHECK(cudaGetLastError());
+    dec_rope_ensure_table(max_seq_len + 1);
+
+    int total = 0;
+    for (int s = 0; s < num_seqs; s++) {
+        total += (cu_seqlens[s + 1] - cu_seqlens[s]) * n_heads * half_dim;
     }
-    if (k != NULL) {
-        dim3 block(half_dim);
-        dim3 grid(kv_heads, seq_len);
-        rope_generic_kernel<<<grid, block>>>(k, pos_offset, seq_len, kv_heads, head_dim);
-        CUDA_CHECK(cudaGetLastError());
-    }
+    if (total <= 0) return;
+
+    int block = 128;
+    int grid = (total + block - 1) / block;
+    rope_decoder_batched_kernel<<<grid, block>>>(
+        buf, d_dec_rope_cos, d_dec_rope_sin, cu_seqlens,
+        num_seqs, n_heads, head_dim, half_dim);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 /* ============================================================================

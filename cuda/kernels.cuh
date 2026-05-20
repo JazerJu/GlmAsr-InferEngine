@@ -44,6 +44,10 @@ void rope_decoder(__nv_bfloat16 *q, __nv_bfloat16 *k,
                   int pos_offset, int seq_len,
                   int q_heads, int kv_heads, int head_dim);
 
+void rope_decoder_batched(__nv_bfloat16 *buf,
+                          const int *cu_seqlens,
+                          int num_seqs, int max_seq_len,
+                          int n_heads, int head_dim);
 void embedding_lookup(__nv_bfloat16 *out, const __nv_bfloat16 *table,
                       const int *ids, int n, int dim);
 
