@@ -23,6 +23,16 @@ def to_cute_tensor(t: torch.Tensor) -> cute.Tensor:
     return from_dlpack(t, enable_tvm_ffi=True, assumed_align=16).mark_layout_dynamic()
 
 
+def assume_strides_128b_aligned(t: cute.Tensor):
+    divby = 128 // t.element_type.width
+    strides = tuple(cute.assume(s, divby=divby) for s in t.stride[:-1])
+    return (*strides, t.stride[-1])
+
+
+def assume_tensor_128b_aligned(t: cute.Tensor) -> cute.Tensor:
+    return cute.make_tensor(t.iterator, cute.make_layout(t.shape, stride=assume_strides_128b_aligned(t)))
+
+
 class FlashAttention2VarlenSm80:
     def __init__(self, head_dim: int, is_causal: bool, num_warps: int, tile_m: int = 64, tile_n: int = TILE_N):
         self.head_dim = head_dim
@@ -84,10 +94,10 @@ class FlashAttention2VarlenSm80:
         return sQ_layout_atom, sQ_layout, sK_layout, sV_layout, sO_layout
 
     def _make_gmem_tiled_copies(self, sQ_layout_atom):
-        universal_copy_bits = 16
+        universal_copy_bits = 128
         async_copy_elems = universal_copy_bits // self.dtype.width
         atom_async_copy = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(),
+            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
             self.dtype,
             num_bits_per_copy=universal_copy_bits,
         )
@@ -131,6 +141,10 @@ class FlashAttention2VarlenSm80:
             raise TypeError("All tensors must have the same dtype")
         if cutlass.const_expr(mQ.element_type != cutlass.BFloat16):
             raise TypeError("This kernel is BF16-only")
+        mQ = assume_tensor_128b_aligned(mQ)
+        mK = assume_tensor_128b_aligned(mK)
+        mV = assume_tensor_128b_aligned(mV)
+        mO = assume_tensor_128b_aligned(mO)
 
         sQ_layout_atom, sQ_layout, sK_layout, sV_layout, sO_layout = self._make_smem_layouts()
         gmem_tiled_copy_QKV, gmem_tiled_copy_O = self._make_gmem_tiled_copies(sQ_layout_atom)
