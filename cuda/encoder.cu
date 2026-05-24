@@ -167,6 +167,7 @@ static void free_encoder_buffers(void);
 #define ENCODER_FA_FA2_N_SUBS 2
 #define ENCODER_FA_DEFAULT_MIN_SEQ 1500
 #define ENCODER_FA_DEFAULT_LONG_MIN_SEQ ENCODER_FA_DEFAULT_MIN_SEQ
+#define MAX_FA_VARLEN_BATCH 256
 #define ENCODER_FA_DEFAULT_SMEM_LIMIT (99 * 1024)
 #define ENCODER_QK_MMA_TILE 16
 __device__ __constant__ float k_encoder_rope_inv_freq_even[8] = {
@@ -2049,26 +2050,40 @@ static void encoder_forward_internal(
             int qkv_stride = use_qkv_fused ? 3 * hidden_dim : hidden_dim;
             if (!use_qkv_fused) {
         encoder_rope_fast(q_base, k_base,
-                                             total_rows, num_heads, head_dim,
-                                             qkv_stride, qkv_stride);
+                                              total_rows, num_heads, head_dim,
+                                              qkv_stride, qkv_stride);
             }
-            int cu_need = num_seqs + 1;
+            int cu_need = MAX_FA_VARLEN_BATCH + 1;
             if (cu_need > d_encoder_cu_seqlens_cap) {
                 if (d_encoder_cu_seqlens) { cudaFree(d_encoder_cu_seqlens); d_encoder_cu_seqlens = NULL; }
                 CUDA_CHECK(cudaMalloc(&d_encoder_cu_seqlens, (size_t)cu_need * sizeof(int)));
                 d_encoder_cu_seqlens_cap = cu_need;
             }
-            CUDA_CHECK(cudaMemcpy(d_encoder_cu_seqlens, seq_offsets,
-                                  (size_t)num_seqs * sizeof(int), cudaMemcpyHostToDevice));
-            int total_tokens_val = seq_offsets[num_seqs - 1] + seq_lens[num_seqs - 1];
-            CUDA_CHECK(cudaMemcpy(d_encoder_cu_seqlens + num_seqs, &total_tokens_val,
-                                  sizeof(int), cudaMemcpyHostToDevice));
-
-            int fa2_ok = flash_fwd_vllm_launch_varlen(
-                (void *)q_base, (void *)k_base, (void *)v_base, (void *)d_attn_out,
-                total_rows, max_seq_len, num_heads, head_dim,
-                qkv_stride, qkv_stride, qkv_stride,
-                num_seqs, d_encoder_cu_seqlens);
+            int seqs_done = 0;
+            int fa2_ok = 1;
+            while (seqs_done < num_seqs && fa2_ok) {
+                int batch_n = num_seqs - seqs_done;
+                if (batch_n > MAX_FA_VARLEN_BATCH) batch_n = MAX_FA_VARLEN_BATCH;
+                int batch_start_off = seq_offsets[seqs_done];
+                int batch_end = seqs_done + batch_n - 1;
+                int batch_tokens = seq_offsets[batch_end] + seq_lens[batch_end] - batch_start_off;
+                int host_cu[MAX_FA_VARLEN_BATCH + 1];
+                for (int i = 0; i < batch_n; i++) {
+                    host_cu[i] = seq_offsets[seqs_done + i] - batch_start_off;
+                }
+                host_cu[batch_n] = batch_tokens;
+                CUDA_CHECK(cudaMemcpy(d_encoder_cu_seqlens, host_cu,
+                                       (size_t)(batch_n + 1) * sizeof(int), cudaMemcpyHostToDevice));
+                fa2_ok = flash_fwd_vllm_launch_varlen(
+                    (void *)(q_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                    (void *)(k_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                    (void *)(v_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                    (void *)(d_attn_out + (size_t)batch_start_off * (size_t)hidden_dim),
+                    batch_tokens, max_seq_len, num_heads, head_dim,
+                    qkv_stride, qkv_stride, qkv_stride,
+                    batch_n, d_encoder_cu_seqlens);
+                seqs_done += batch_n;
+            }
             if (!fa2_ok) {
                 use_batched_fa2 = 0;
             }
