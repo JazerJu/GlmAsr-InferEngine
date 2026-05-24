@@ -2,6 +2,8 @@ build/
 glm_asr_infer
 audio_ref.bin
 .omc/
+.agents/
+.ruff_cache/
 .codex/
 *.o
 *.cu.o
@@ -11,3 +13,5 @@ audio_ref.bin
 *.rec
 !README.md
 scheduler_test_bin
+best_rec/
+nsys_rec/

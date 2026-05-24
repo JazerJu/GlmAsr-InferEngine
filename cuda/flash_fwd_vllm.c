@@ -48,6 +48,24 @@ static int ensure_cu_seqlens(int seqlen) {
 static void fa2_init(void) {
     if (g_init_done) return;
     g_init_done = 1;
+
+    /* Try CuteDSL FA2 bridge first (our self-contained kernel) */
+    void *cutedsl = dlopen("cutedsl_fa/fa2_bridge_v2.so", RTLD_LAZY | RTLD_LOCAL);
+    if (cutedsl) {
+        thin_avail_fn enc_avail = (thin_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_available");
+        if (enc_avail && enc_avail()) {
+            g_thin_avail  = enc_avail;
+            g_thin_launch = (thin_launch_strided_fn)dlsym(cutedsl, "flash_fwd_vllm_launch");
+            g_thin_gqa_avail = (thin_gqa_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_gqa_available");
+            g_thin_gqa_launch = (thin_gqa_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_gqa_launch");
+            g_thin_varlen_launch = (thin_varlen_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_launch_varlen");
+            fprintf(stderr, "FA2 CuteDSL: loaded direct-link kernel\n");
+            return;
+        }
+        fprintf(stderr, "FA2 CuteDSL: not available, trying vLLM...\n");
+        dlclose(cutedsl);
+    }
+
     const char *vp = "/data/fwsr/glm-asr/GLM-ASR/venv/lib/python3.12/site-packages/vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so";
     g_vllm_handle = dlopen(vp, RTLD_LAZY | RTLD_GLOBAL);
     if (!g_vllm_handle) { fprintf(stderr,"FA2: dlopen vllm.so: %s\n",dlerror()); return; }

@@ -1,8 +1,8 @@
-# GLM-ASR NVFP4 Inference Engine
+# GLM-ASR Inference Engine
 
 ## OVERVIEW
 
-Pure CUDA C inference engine for `glm-asr-nvfp4-awq` (speech-to-text). Loads FP4-packed safetensors weights, processes PCM/WAV audio through mel spectrogram → encoder → decoder pipeline, outputs transcribed text. Target: RTX 50 series (Blackwell SM120).
+Pure CUDA C inference engine for `GLM-ASR-Nano-2512` (speech-to-text). Loads BF16 safetensors weights, processes PCM/WAV audio through mel spectrogram → encoder → decoder pipeline, outputs transcribed text. Target: RTX 50 series (Blackwell SM120). Best benchmark results use BF16 weights (NVFP4 path available but slower without w4a16 quantization).
 
 This file should stay focused on repo-wide guidance. Put directory-specific detail in `src/AGENTS.md`, `cuda/AGENTS.md`, and `include/AGENTS.md`.
 
@@ -227,26 +227,36 @@ compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
 Canonical batch benchmark commands (run from repo root `Infer-engine/`):
 
 ```bash
-# Full 2611-sample benchmark (current standard run)
+# Model path (BF16 — best performing)
+MODEL_BF16=/data/.cache/huggingface/hub/models--zai-org--GLM-ASR-Nano-2512/snapshots/61ba4e0b3309b6656edea3e93e419f7bd5c61957
+
+# Full 2611-sample benchmark with FA2 thin wrapper (best: 45.9s / RTFx 417x)
+GLMASR_VRAM_UTIL=0.9 \
+GLMASR_MAX_SEQS=256 \
+GLMASR_ENCODER_FA_PIPELINED=1 \
+GLMASR_ENCODER_FA_VLLM=1 \
+GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 \
+GLMASR_ENCODER_FA_MIN_SEQ=1 \
 python3 eval_batch_test.py \
   --engine ./glm_asr_infer \
-  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
+  --model $MODEL_BF16 \
   --mel /data/fwsr/glm-asr/output/mel_filters.bin \
   --start 9 --num 2611
 
-# Same benchmark with engine profile logs enabled (recommended)
-GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_PROFILE=1 \
-python3 eval_batch_test.py \
-  --engine ./glm_asr_infer \
-  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
-  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
-  --start 9 --num 2611 \
-  2> /tmp/glmasr_profile.log
+# Pad30s encoder-only benchmark (best: 11.2s / RTFx 686x vs vLLM 12.0s / 639x)
+GLMASR_VRAM_UTIL=0.9 \
+GLMASR_MAX_SEQS=256 \
+GLMASR_MAX_NEW_TOKENS=1 \
+GLMASR_ENCODER_FA_PIPELINED=1 \
+GLMASR_ENCODER_FA_VLLM=1 \
+GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 \
+GLMASR_ENCODER_FA_MIN_SEQ=1 \
+python3 eval_batch_pad30.py --model $MODEL_BF16
 
 # Quick smoke test
 python3 eval_batch_test.py \
   --engine ./glm_asr_infer \
-  --model /data/fwsr/glm-asr/GLM-ASR/glm-asr-nvfp4-awq \
+  --model $MODEL_BF16 \
   --mel /data/fwsr/glm-asr/output/mel_filters.bin \
   --start 9 --num 4
 
@@ -258,6 +268,36 @@ make bench
 make tma-bench
 ./tma_copy_bench 20000
 ```
+
+### NSYS profiling (pad30s encoder-only)
+
+```bash
+nsys profile --trace=cuda,nvtx --output=/tmp/ie_pad30_enc --force-overwrite=true \
+  bash -c 'GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_MAX_NEW_TOKENS=1 \
+    GLMASR_ENCODER_FA_PIPELINED=1 GLMASR_ENCODER_FA_VLLM=1 \
+    GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 GLMASR_ENCODER_FA_MIN_SEQ=1 \
+    python3 eval_batch_pad30.py --model '"$MODEL_BF16"
+
+# Export kernel CSV
+nsys stats --report cuda_gpu_kern_sum /tmp/ie_pad30_enc.nsys-rep
+```
+
+#### Encoder kernel total time comparison (pad30s, 256 audios, encoder-only)
+
+| | IE FA2 batched (final) | IE FA2 per-seq | vLLM |
+|---|---|---|---|
+| FA2 kernel | 1,062 ms (416 launches) | 1,267 ms (8192 launches) | 1,100 ms (1568 launches) |
+| Main MatMul | 6,450 ms | 8,168 ms | 8,506 ms |
+| GPU total | ~10,700 ms | ~12,117 ms | ~10,730 ms |
+| Wall time | 11.2s (RTFx 686x) |  | 12.0s (RTFx 639x) |
+
+Key findings:
+- FA2 batched varlen (commit a9b98a6): 8192 -> 416 kernel calls, saved 205ms
+- GELU fusion (commit 744e614): fused into MatMul epilogue, saved ~300ms
+- IE MatMul 24% faster than vLLM (6,450 vs 8,506 ms)
+- IE GPU total ~= vLLM (10,700 vs 10,730 ms), IE wall time 7% faster
+
+NSYS files archived in `nsys_rec/` and in `/tmp/`.
 
 ## VERIFICATION
 
@@ -273,7 +313,7 @@ make tma-bench
 - Weight store uses linear scan O(n) with first-char fast reject — fine for 1361 tensors
 - Legacy `KVCache` (contiguous) kept alongside paged `KVPool` for backward compat
 - `scheduler_test.c` is a standalone host-side scheduler unit test, but it still depends on `src/kv_pool.c` and CUDA headers
-- Model requires ~644MB FP4 safetensors → ~2.5GB bf16 after dequant (fits 16GB VRAM)
+- Model requires ~2.5GB BF16 weights (fits 16GB VRAM); NVFP4 variant available but slower without w4a16 quantization
 - Encoder handles up to 1500 tokens (30s audio → 3000 mel → conv stride 2)
 - Max decoder sequence: 19 (text prompt) + audio_tokens + 500 (max_new_tokens)
 - `.wav` files decoded natively via `dr_wav` (mono 16 kHz required); `.bin` treated as raw float32 PCM
