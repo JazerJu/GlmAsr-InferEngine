@@ -50,7 +50,7 @@ static void fa2_init(void) {
     g_init_done = 1;
 
     /* Try CuteDSL FA2 bridge first (our self-contained kernel) */
-    void *cutedsl = dlopen("cutedsl_fa/fa2_bridge_v2.so", RTLD_LAZY | RTLD_LOCAL);
+    void *cutedsl = dlopen("cutedsl_fa/fa2_bridge.so", RTLD_LAZY | RTLD_LOCAL);
     if (cutedsl) {
         thin_avail_fn enc_avail = (thin_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_available");
         if (enc_avail && enc_avail()) {
