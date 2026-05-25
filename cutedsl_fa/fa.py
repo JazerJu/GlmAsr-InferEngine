@@ -15,15 +15,19 @@
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional, Union
 
 import torch
 import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass import Float32, Int32
-from cutlass.cute.nvgpu import cpasync, warp
+from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cute.runtime import from_dlpack
+from cutlass.utils import LayoutEnum
+from quack import layout_utils
 
 
 TILE_N = 128
@@ -46,7 +50,15 @@ def assume_tensor_128b_aligned(t: cute.Tensor) -> cute.Tensor:
 
 
 class FlashAttention2VarlenSm80:
-    def __init__(self, head_dim: int, is_causal: bool, num_warps: int, tile_m: int = 64, tile_n: int = TILE_N):
+    def __init__(
+        self,
+        head_dim: int,
+        is_causal: bool,
+        num_warps: int,
+        tile_m: int = 64,
+        tile_n: int = TILE_N,
+        use_tma_kv: bool = False,
+    ):
         self.head_dim = head_dim
         self.head_dim_padded = ((head_dim + 31) // 32) * 32
         # This SM120-local entry is specialized for GLM-ASR's exact head dims
@@ -57,6 +69,7 @@ class FlashAttention2VarlenSm80:
         self.num_threads = num_warps * 32
         self.tile_m = tile_m
         self.tile_n = tile_n
+        self.use_tma_kv = use_tma_kv
         self.dtype = cutlass.BFloat16
 
     def _make_acc_tensor_mn_view(self, acc: cute.Tensor) -> cute.Tensor:
@@ -95,6 +108,17 @@ class FlashAttention2VarlenSm80:
             acc_O_mn[r, None] = acc_O_mn[r, None].load() * scale
 
     def _make_smem_layouts(self):
+        def _make_tma_smem_layout(shape):
+            smem_layout_atom = warpgroup.make_smem_layout_atom(
+                sm90_utils_basic.get_smem_layout_atom(
+                    LayoutEnum.ROW_MAJOR,
+                    self.dtype,
+                    shape[1],
+                ),
+                self.dtype,
+            )
+            return cute.tile_to_shape(smem_layout_atom, cute.append(shape, 1), (0, 1, 2))
+
         smem_k_block_size = 64 if self.head_dim_padded % 64 == 0 else 32
         swizzle_bits = 3 if smem_k_block_size == 64 else 2
         sQ_layout_atom = cute.make_composed_layout(
@@ -103,8 +127,12 @@ class FlashAttention2VarlenSm80:
             cute.make_layout((8, smem_k_block_size), stride=(smem_k_block_size, 1)),
         )
         sQ_layout = cute.tile_to_shape(sQ_layout_atom, (self.tile_m, self.head_dim_padded), (0, 1))
-        sK_layout = cute.tile_to_shape(sQ_layout_atom, (self.tile_n, self.head_dim_padded), (0, 1))
-        sV_layout = cute.tile_to_shape(sQ_layout_atom, (self.tile_n, self.head_dim_padded), (0, 1))
+        if self.use_tma_kv:
+            sK_layout = _make_tma_smem_layout((self.tile_n, self.head_dim_padded))
+            sV_layout = _make_tma_smem_layout((self.tile_n, self.head_dim_padded))
+        else:
+            sK_layout = cute.tile_to_shape(sQ_layout_atom, (self.tile_n, self.head_dim_padded), (0, 1))
+            sV_layout = cute.tile_to_shape(sQ_layout_atom, (self.tile_n, self.head_dim_padded), (0, 1))
         sO_layout = sQ_layout
         return sQ_layout_atom, sQ_layout, sK_layout, sV_layout, sO_layout
 
@@ -164,12 +192,38 @@ class FlashAttention2VarlenSm80:
         sQ_layout_atom, sQ_layout, sK_layout, sV_layout, sO_layout = self._make_smem_layouts()
         gmem_tiled_copy_QKV, gmem_tiled_copy_O = self._make_gmem_tiled_copies(sQ_layout_atom)
         tiled_mma = self._make_tiled_mma()
+        tma_atom_K, tma_tensor_K = None, mK
+        tma_atom_V, tma_tensor_V = None, mV
+        if cutlass.const_expr(self.use_tma_kv):
+            mK_tma = cute.make_tensor(mK.iterator, cute.select(mK.layout, mode=[0, 2, 1]))
+            mV_tma = cute.make_tensor(mV.iterator, cute.select(mV.layout, mode=[0, 2, 1]))
+            tma_copy_KV = cpasync.CopyBulkTensorTileG2SOp()
+            tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
+                tma_copy_KV,
+                mK_tma,
+                sK_layout,
+                (self.tile_n, self.head_dim_padded),
+            )
+            tma_atom_V, tma_tensor_V = cpasync.make_tiled_tma_atom(
+                tma_copy_KV,
+                mV_tma,
+                sV_layout,
+                (self.tile_n, self.head_dim_padded),
+            )
 
-        @cute.struct
-        class SharedStorage:
-            sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
-            sK: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sK_layout)], 1024]
-            sV: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sV_layout)], 1024]
+        if cutlass.const_expr(self.use_tma_kv):
+            @cute.struct
+            class SharedStorage:
+                mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+                sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
+                sK: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sK_layout)], 1024]
+                sV: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sV_layout)], 1024]
+        else:
+            @cute.struct
+            class SharedStorage:
+                sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
+                sK: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sK_layout)], 1024]
+                sV: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sV_layout)], 1024]
 
         grid_dim = (cute.ceil_div(max_seqlen, self.tile_m), num_seqs, cute.size(mQ.shape[1]))
         self.kernel(
@@ -185,6 +239,10 @@ class FlashAttention2VarlenSm80:
             sO_layout,
             gmem_tiled_copy_QKV,
             gmem_tiled_copy_O,
+            tma_atom_K,
+            tma_tensor_K,
+            tma_atom_V,
+            tma_tensor_V,
             tiled_mma,
             SharedStorage,
         ).launch(
@@ -204,11 +262,15 @@ class FlashAttention2VarlenSm80:
         mCuSeqlens: cute.Tensor,
         softmax_scale_log2: Float32,
         sQ_layout: cute.ComposedLayout,
-        sK_layout: cute.ComposedLayout,
-        sV_layout: cute.ComposedLayout,
+        sK_layout: Union[cute.Layout, cute.ComposedLayout],
+        sV_layout: Union[cute.Layout, cute.ComposedLayout],
         sO_layout: cute.ComposedLayout,
         gmem_tiled_copy_QKV: cute.TiledCopy,
         gmem_tiled_copy_O: cute.TiledCopy,
+        tma_atom_K: Optional[cute.CopyAtom],
+        tma_tensor_K: cute.Tensor,
+        tma_atom_V: Optional[cute.CopyAtom],
+        tma_tensor_V: cute.Tensor,
         tiled_mma: cute.TiledMma,
         SharedStorage: cutlass.Constexpr,
     ):
@@ -240,13 +302,24 @@ class FlashAttention2VarlenSm80:
 
             smem = cutlass.utils.SmemAllocator()
             storage = smem.allocate(SharedStorage)
+            mbar_ptr = None
+            if cutlass.const_expr(self.use_tma_kv):
+                mbar_ptr = storage.mbar_ptr.data_ptr()
             sQ = storage.sQ.get_tensor(sQ_layout)
             sK = storage.sK.get_tensor(sK_layout)
             sV = storage.sV.get_tensor(sV_layout)
-            sVt = cute.composition(
-                sV,
-                cute.make_layout((self.head_dim_padded, self.tile_n), stride=(self.tile_n, 1)),
-            )
+            if cutlass.const_expr(self.use_tma_kv):
+                sK_tma = sK
+                sV_tma = sV
+                sK = sK_tma[None, None, 0]
+                sV = sV_tma[None, None, 0]
+            if cutlass.const_expr(self.use_tma_kv):
+                sVt = layout_utils.transpose_view(sV_tma)[None, None, 0]
+            else:
+                sVt = cute.composition(
+                    sV,
+                    cute.make_layout((self.head_dim_padded, self.tile_n), stride=(self.tile_n, 1)),
+                )
 
             gmem_thr_copy_QKV = gmem_tiled_copy_QKV.get_slice(tidx)
             tQgQ = gmem_thr_copy_QKV.partition_S(gQ)
@@ -255,6 +328,25 @@ class FlashAttention2VarlenSm80:
             tKsK = gmem_thr_copy_QKV.partition_D(sK)
             tVgV = gmem_thr_copy_QKV.partition_S(gV)
             tVsV = gmem_thr_copy_QKV.partition_D(sV)
+            if cutlass.const_expr(self.use_tma_kv):
+                k_tma_seq = cute.domain_offset((q_start, 0), tma_tensor_K[None, None, kv_head])
+                v_tma_seq = cute.domain_offset((q_start, 0), tma_tensor_V[None, None, kv_head])
+                gK_tma = cute.local_tile(k_tma_seq, (self.tile_n, self.head_dim_padded), (None, 0))
+                gV_tma = cute.local_tile(v_tma_seq, (self.tile_n, self.head_dim_padded), (None, 0))
+                tKsK_tma, tKgK_tma = cpasync.tma_partition(
+                    tma_atom_K,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sK_tma, 0, 2),
+                    cute.group_modes(gK_tma, 0, 2),
+                )
+                tVsV_tma, tVgV_tma = cpasync.tma_partition(
+                    tma_atom_V,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(sV_tma, 0, 2),
+                    cute.group_modes(gV_tma, 0, 2),
+                )
 
             thr_mma = tiled_mma.get_slice(tidx)
             tSrQ = thr_mma.make_fragment_A(thr_mma.partition_A(sQ))
@@ -329,6 +421,15 @@ class FlashAttention2VarlenSm80:
                 tVgV=tVgV,
                 tVsV=tVsV,
                 tKVcKV=tKVcKV,
+                tma_atom_K=tma_atom_K,
+                tKgK_tma=tKgK_tma if cutlass.const_expr(self.use_tma_kv) else None,
+                tKsK_tma=tKsK_tma if cutlass.const_expr(self.use_tma_kv) else None,
+                tma_atom_V=tma_atom_V,
+                tVgV_tma=tVgV_tma if cutlass.const_expr(self.use_tma_kv) else None,
+                tVsV_tma=tVsV_tma if cutlass.const_expr(self.use_tma_kv) else None,
+                mbar_ptr=mbar_ptr,
+                tma_k_bytes=cute.size_in_bytes(self.dtype, sK_layout) if cutlass.const_expr(self.use_tma_kv) else 0,
+                tma_v_bytes=cute.size_in_bytes(self.dtype, sV_layout) if cutlass.const_expr(self.use_tma_kv) else 0,
                 smem_tiled_copy_Q=smem_tiled_copy_Q,
                 smem_tiled_copy_K=smem_tiled_copy_K,
                 smem_tiled_copy_V=smem_tiled_copy_V,
@@ -381,6 +482,33 @@ class FlashAttention2VarlenSm80:
                     cute.copy(gmem_tiled_copy_O, tOrO[None, rest_m, None], tOgO[None, rest_m, None])
 
     @cute.jit
+    def load_tma_full_tile(
+        self,
+        tma_atom: cute.CopyAtom,
+        tXgX_tma: cute.Tensor,
+        tXsX_tma: cute.Tensor,
+        n_block: Int32,
+        mbar_ptr: cutlass.Pointer,
+        tma_bytes: cutlass.Constexpr,
+    ):
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        cute.arch.barrier()
+        if warp_idx == 0:
+            with cute.arch.elect_one():
+                cute.arch.mbarrier_init(mbar_ptr, 1)
+                cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, tma_bytes)
+        cute.arch.barrier()
+        if warp_idx == 0:
+            cute.copy(
+                tma_atom,
+                tXgX_tma[None, n_block],
+                tXsX_tma[None, 0],
+                tma_bar_ptr=mbar_ptr,
+            )
+        cute.arch.mbarrier_wait(mbar_ptr, 0)
+        cute.arch.barrier()
+
+    @cute.jit
     def compute_one_n_block(self, params: SimpleNamespace, is_first_n_block: cutlass.Constexpr, in_mask_steps: cutlass.Constexpr):
         acc_shape_S = params.thr_mma.partition_shape_C((self.tile_m, self.tile_n))
         acc_S = cute.make_fragment(acc_shape_S, Float32)
@@ -399,11 +527,21 @@ class FlashAttention2VarlenSm80:
                 else:
                     params.tVsV[None, n, None].fill(0.0)
         else:
-            cute.copy(
-                params.gmem_tiled_copy_QKV,
-                params.tVgV[None, None, None, params.n_block],
-                params.tVsV,
-            )
+            if cutlass.const_expr(self.use_tma_kv):
+                self.load_tma_full_tile(
+                    params.tma_atom_V,
+                    params.tVgV_tma,
+                    params.tVsV_tma,
+                    params.n_block,
+                    params.mbar_ptr + 1,
+                    params.tma_v_bytes,
+                )
+            else:
+                cute.copy(
+                    params.gmem_tiled_copy_QKV,
+                    params.tVgV[None, None, None, params.n_block],
+                    params.tVsV,
+                )
         cute.arch.cp_async_commit_group()
 
         cute.copy(params.smem_tiled_copy_Q, params.tSsQ[None, None, 0], params.tSrQ_copy_view[None, None, 0])
@@ -417,12 +555,22 @@ class FlashAttention2VarlenSm80:
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier()
         if params.n_block > 0:
-            cute.copy(
-                params.gmem_tiled_copy_QKV,
-                params.tKgK[None, None, None, params.n_block - 1],
-                params.tKsK,
-            )
-            cute.arch.cp_async_commit_group()
+            if cutlass.const_expr(self.use_tma_kv):
+                self.load_tma_full_tile(
+                    params.tma_atom_K,
+                    params.tKgK_tma,
+                    params.tKsK_tma,
+                    params.n_block - 1,
+                    params.mbar_ptr,
+                    params.tma_k_bytes,
+                )
+            else:
+                cute.copy(
+                    params.gmem_tiled_copy_QKV,
+                    params.tKgK[None, None, None, params.n_block - 1],
+                    params.tKsK,
+                )
+                cute.arch.cp_async_commit_group()
 
         self.softmax_rescale_O(params, acc_S, is_first_n_block, in_mask_steps)
 
