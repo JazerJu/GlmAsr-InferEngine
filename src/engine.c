@@ -16,7 +16,7 @@
 #include "cuda_kernels.h"
 
 #define ENGINE_MAX_SCHED_SEQS 256
-#define ENGINE_MAX_BATCHED_TOKENS 8192
+#define ENGINE_MAX_BATCHED_TOKENS 10000
 
 static int engine_profile_enabled_from_env(void) {
     static int cached = -1;
