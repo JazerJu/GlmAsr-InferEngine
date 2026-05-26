@@ -252,6 +252,14 @@ static int encoder_fa_vllm_enabled(void) {
     return cached;
 }
 
+static int encoder_fa_dense_tma_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = encoder_env_int_bounded("GLMASR_ENCODER_FA_DENSE_TMA", 0, 0, 1);
+    }
+    return cached;
+}
+
 static int encoder_qkv_fused_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -2067,6 +2075,26 @@ static void encoder_forward_internal(
                 int batch_start_off = seq_offsets[seqs_done];
                 int batch_end = seqs_done + batch_n - 1;
                 int batch_tokens = seq_offsets[batch_end] + seq_lens[batch_end] - batch_start_off;
+                int dense_tma_ok = 0;
+                if (encoder_fa_dense_tma_enabled() && flash_fwd_vllm_dense_tma_available()) {
+                    int dense_seq_len = seq_lens[seqs_done];
+                    int dense_layout = dense_seq_len > 0;
+                    for (int i = 0; i < batch_n && dense_layout; i++) {
+                        int idx = seqs_done + i;
+                        dense_layout = seq_lens[idx] == dense_seq_len &&
+                                       seq_offsets[idx] - batch_start_off == i * dense_seq_len;
+                    }
+                    if (dense_layout) {
+                        dense_tma_ok = flash_fwd_vllm_launch_dense_tma(
+                            (void *)(q_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                            (void *)(k_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                            (void *)(v_base + (size_t)batch_start_off * (size_t)qkv_stride),
+                            (void *)(d_attn_out + (size_t)batch_start_off * (size_t)hidden_dim),
+                            batch_n, dense_seq_len, num_heads, head_dim,
+                            qkv_stride, qkv_stride, qkv_stride);
+                    }
+                }
+                if (!dense_tma_ok) {
                 int host_cu[MAX_FA_VARLEN_BATCH + 1];
                 for (int i = 0; i < batch_n; i++) {
                     host_cu[i] = seq_offsets[seqs_done + i] - batch_start_off;
@@ -2082,6 +2110,7 @@ static void encoder_forward_internal(
                     batch_tokens, max_seq_len, num_heads, head_dim,
                     qkv_stride, qkv_stride, qkv_stride,
                     batch_n, d_encoder_cu_seqlens);
+                }
                 seqs_done += batch_n;
             }
             if (!fa2_ok) {

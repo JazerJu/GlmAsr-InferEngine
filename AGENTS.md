@@ -299,6 +299,103 @@ Key findings:
 
 NSYS files archived in `nsys_rec/` and in `/tmp/`.
 
+### Nsight Compute profiling (per-kernel stall/spill analysis)
+
+```bash
+MODEL_BF16=/data/.cache/huggingface/hub/models--zai-org--GLM-ASR-Nano-2512/snapshots/61ba4e0b3309b6656edea3e93e419f7bd5c61957
+NCU=/usr/local/NVIDIA-Nsight-Compute-2025.4/ncu
+
+# Profile varlen FA2 kernel (requires thin wrapper path — temporarily move fa2_bridge.so)
+mv cutedsl_fa/fa2_bridge.so cutedsl_fa/fa2_bridge.so.bak
+$NCU --kernel-name "regex:flash_fwd_kernel" --launch-skip 0 --launch-count 1 \
+  --set full --csv -o nsys_rec/ncu_varlen_fa2 -f -- \
+  bash -c "cd /data/fwsr/glm-asr/Infer-engine && \
+    GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_MAX_NEW_TOKENS=1 \
+    GLMASR_ENCODER_FA_PIPELINED=1 GLMASR_ENCODER_FA_VLLM=1 \
+    GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 GLMASR_ENCODER_FA_MIN_SEQ=1 \
+    python3 eval_batch_pad30.py --model $MODEL_BF16"
+mv cutedsl_fa/fa2_bridge.so.bak cutedsl_fa/fa2_bridge.so
+
+# Profile CuteDSL TMA kernel
+$NCU --kernel-name "regex:.*TMAOptimized.*" --launch-skip 0 --launch-count 1 \
+  --set basic --csv -o nsys_rec/ncu_tma_basic -f -- \
+  bash -c "...same env with GLMASR_ENCODER_FA_DENSE_TMA=1..."
+
+# Full stall/spill analysis on TMA kernel
+$NCU --kernel-name "regex:.*TMAOptimized.*" --launch-skip 0 --launch-count 1 \
+  --set full --csv -o nsys_rec/ncu_tma_full -f -- \
+  bash -c "...same env..."
+
+# Readable metrics summary
+$NCU --import nsys_rec/ncu_varlen_fa2.ncu-rep --page details
+$NCU --import nsys_rec/ncu_tma_full.ncu-rep --page details
+```
+
+**Note**: `ncu` cannot profile kernels loaded via `cuLibraryLoadData` (CuteDSL).
+To profile varlen FA2, temporarily rename `fa2_bridge.so` so the binary falls
+back to the thin wrapper path (which uses `cuModuleLoad`).
+CuteDSL TMA kernel (`fa2_enc_dense_tma_fwd`) IS profileable via `--set basic/full`
+when loaded from `fa2_bridge.so` (name filter: `regex:.*TMAOptimized.*`).
+
+#### Profiling key findings (pad30, 256x30s, RTX 5070 Ti, 2026-05-26)
+
+| Metric | varlen FA2 (thin) | TMA 64×80 (CuteDSL) |
+|--------|-------------------|---------------------|
+| Duration/launch | 3.94 ms | 3.93 ms |
+| Grid | 6,000 blocks (128t) | 12,000 blocks (160t) |
+| Registers/thread | 255 (19% spill to L1) | 128 (near-zero spill) |
+| SM Compute | 95.78% | 94.33% |
+| Memory Throughput | 22.03% | 39.23% |
+| DRAM Throughput | 10.90% | 10.77% |
+| L1/TEX Throughput | 15.44% | 24.72% |
+
+Stall breakdown (warps/SM, per-issue-active cycle):
+
+| Stall reason | varlen FA2 (8 warps/SM) | TMA (15 warps/SM) |
+|-------------|------------------------|-------------------|
+| math_pipe_throttle | 8.97 (59.8%) | 6.70 (44.7%) |
+| long_scoreboard (mem) | 0.32 (2.1%) | 0.47 (3.1%) |
+| short_scoreboard (shm) | 0.17 (1.1%) | 0.46 (3.1%) |
+| selected (active) | 1.00 (6.7%) | 1.00 (6.7%) |
+| sleeping (producer idle) | — | 2.50 (16.6%) |
+| wait (barrier) | 2.15 (14.3%) | 2.07 (13.8%) |
+
+Conclusions:
+- Both kernels are **compute-bound** (SM 94-96%). Copy is NOT the bottleneck
+  (DRAM 11%, long_scoreboard <4% of warp time).
+- TMA trades register spill (varlen's 19% → near-zero) for warp-specialization
+  overhead (~30% warps sleeping/waiting). Net: identical duration (3.93ms).
+- Warp-specialized TMA provides zero advantage over flat-scheduled cp.async for
+  this encoder shape (N=20 heads, D=64 head_dim, S=1499 sequence).
+- fa2_kernel.py (custom CuteDSL varlen) ties TMA at 10.8s pad30 wall time;
+  both beat the upstream vLLM thin wrapper (11.0s).
+- The only remaining high-ROI optimization for fa2_kernel.py: replace
+  `warp.MmaF16BF16Op` (WMMA) with hand-written `mma.sync` PTX to reduce
+  register pressure (255→~180 regs, spill 19%→~5%), estimated 3-5% gain.
+- Archived .ncu-rep files in `nsys_rec/`; note they are large (28MB each)
+  and git-ignored.
+
+#### Reproducing the builds
+
+```bash
+# Rebuild CuteDSL TMA kernel (adjust GLMASR_TMA_* env vars for config)
+cd cutedsl_fa
+source /data/fwsr/glm-asr/GLM-ASR/venv/bin/activate
+GLMASR_TMA_TILE_M=64 GLMASR_TMA_TILE_N=80 GLMASR_TMA_NUM_STAGES=2 \
+  GLMASR_TMA_USE_TMA_Q=1 python3 fa_tma.py
+
+# Rebuild fa2_bridge.so (must include libtvm_ffi.so with rpath)
+DLPACK=$(python3 -c "import tvm_ffi; print(tvm_ffi.__path__[0])")/include
+TVMFFI_DIR=$(python3 -c "import tvm_ffi; print(tvm_ffi.__path__[0])")/lib
+gcc -shared -fPIC -O2 -o fa2_bridge.so \
+  fa2_bridge.c override_init.o \
+  fa2_enc_varlen_fwd.o fa2_dec_varlen_fwd.o fa2_enc_dense_tma_fwd.o \
+  -I/usr/local/cuda-12.8/include -I$DLPACK \
+  -L/usr/local/cuda-12.8/lib64 libpatched3.a $TVMFFI_DIR/libtvm_ffi.so \
+  -lcuda -lcudart -ldl -lm -lpthread \
+  -Wl,-rpath,$TVMFFI_DIR
+```
+
 ## VERIFICATION
 
 - Build system / headers: run `make`.

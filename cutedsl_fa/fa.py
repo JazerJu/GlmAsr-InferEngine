@@ -26,6 +26,7 @@ import cutlass.utils.hopper_helpers as sm90_utils_basic
 from cutlass import Float32, Int32
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 from cutlass.cute.runtime import from_dlpack
+from cutlass.pipeline import Agent, CooperativeGroup, PipelineTmaAsync, PipelineUserType, make_pipeline_state
 from cutlass.utils import LayoutEnum
 from quack import layout_utils
 
@@ -66,7 +67,9 @@ class FlashAttention2VarlenSm80:
         assert self.head_dim == self.head_dim_padded
         self.is_causal = is_causal
         self.num_warps = num_warps
-        self.num_threads = num_warps * 32
+        self.num_tma_stages = 2
+        self.num_producer_warps = 1 if use_tma_kv else 0
+        self.num_threads = (num_warps + self.num_producer_warps) * 32
         self.tile_m = tile_m
         self.tile_n = tile_n
         self.use_tma_kv = use_tma_kv
@@ -117,7 +120,7 @@ class FlashAttention2VarlenSm80:
                 ),
                 self.dtype,
             )
-            return cute.tile_to_shape(smem_layout_atom, cute.append(shape, 1), (0, 1, 2))
+            return cute.tile_to_shape(smem_layout_atom, cute.append(shape, self.num_tma_stages), (0, 1, 2))
 
         smem_k_block_size = 64 if self.head_dim_padded % 64 == 0 else 32
         swizzle_bits = 3 if smem_k_block_size == 64 else 2
@@ -150,8 +153,9 @@ class FlashAttention2VarlenSm80:
             num_bits_per_copy=universal_copy_bits,
         )
         t_shape_dim_1 = sQ_layout_atom.outer.shape[1] // async_copy_elems
+        copy_threads = self.num_warps * 32
         t_layout = cute.make_ordered_layout(
-            (self.num_threads // t_shape_dim_1, t_shape_dim_1),
+            (copy_threads // t_shape_dim_1, t_shape_dim_1),
             order=(1, 0),
         )
         v_layout = cute.make_layout((1, async_copy_elems))
@@ -214,10 +218,9 @@ class FlashAttention2VarlenSm80:
         if cutlass.const_expr(self.use_tma_kv):
             @cute.struct
             class SharedStorage:
-                mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2]
+                mbar_ptr: cute.struct.MemRange[cutlass.Int64, 2 * self.num_tma_stages]
                 sQ: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sQ_layout)], 1024]
                 sK: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sK_layout)], 1024]
-                sV: cute.struct.Align[cute.struct.MemRange[self.dtype, cute.cosize(sV_layout)], 1024]
         else:
             @cute.struct
             class SharedStorage:
@@ -275,6 +278,10 @@ class FlashAttention2VarlenSm80:
         SharedStorage: cutlass.Constexpr,
     ):
         tidx, _, _ = cute.arch.thread_idx()
+        copy_tidx = tidx
+        if cutlass.const_expr(self.use_tma_kv):
+            copy_tidx = (tidx + (self.num_warps - 1) * 32) % (self.num_warps * 32)
+        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         m_block, seq_idx, q_head = cute.arch.block_idx()
 
         q_start = mCuSeqlens[seq_idx]
@@ -307,21 +314,25 @@ class FlashAttention2VarlenSm80:
                 mbar_ptr = storage.mbar_ptr.data_ptr()
             sQ = storage.sQ.get_tensor(sQ_layout)
             sK = storage.sK.get_tensor(sK_layout)
-            sV = storage.sV.get_tensor(sV_layout)
+            if cutlass.const_expr(self.use_tma_kv):
+                sV = storage.sK.get_tensor(sV_layout)
+            else:
+                sV = storage.sV.get_tensor(sV_layout)
             if cutlass.const_expr(self.use_tma_kv):
                 sK_tma = sK
                 sV_tma = sV
+                sVt_tma = layout_utils.transpose_view(sV_tma)
                 sK = sK_tma[None, None, 0]
                 sV = sV_tma[None, None, 0]
             if cutlass.const_expr(self.use_tma_kv):
-                sVt = layout_utils.transpose_view(sV_tma)[None, None, 0]
+                sVt = sVt_tma[None, None, 0]
             else:
                 sVt = cute.composition(
                     sV,
                     cute.make_layout((self.head_dim_padded, self.tile_n), stride=(self.tile_n, 1)),
                 )
 
-            gmem_thr_copy_QKV = gmem_tiled_copy_QKV.get_slice(tidx)
+            gmem_thr_copy_QKV = gmem_tiled_copy_QKV.get_slice(copy_tidx)
             tQgQ = gmem_thr_copy_QKV.partition_S(gQ)
             tQsQ = gmem_thr_copy_QKV.partition_D(sQ)
             tKgK = gmem_thr_copy_QKV.partition_S(gK)
@@ -348,7 +359,7 @@ class FlashAttention2VarlenSm80:
                     cute.group_modes(gV_tma, 0, 2),
                 )
 
-            thr_mma = tiled_mma.get_slice(tidx)
+            thr_mma = tiled_mma.get_slice(copy_tidx)
             tSrQ = thr_mma.make_fragment_A(thr_mma.partition_A(sQ))
             tSrK = thr_mma.make_fragment_B(thr_mma.partition_B(sK))
             tOrVt = thr_mma.make_fragment_B(thr_mma.partition_B(sVt))
@@ -371,15 +382,18 @@ class FlashAttention2VarlenSm80:
             smem_tiled_copy_Q = cute.make_tiled_copy_A(smem_copy_atom_Q, tiled_mma)
             smem_tiled_copy_K = cute.make_tiled_copy_B(smem_copy_atom_K, tiled_mma)
             smem_tiled_copy_V = cute.make_tiled_copy_B(smem_copy_atom_V, tiled_mma)
-            smem_thr_copy_Q = smem_tiled_copy_Q.get_slice(tidx)
-            smem_thr_copy_K = smem_tiled_copy_K.get_slice(tidx)
-            smem_thr_copy_V = smem_tiled_copy_V.get_slice(tidx)
+            smem_thr_copy_Q = smem_tiled_copy_Q.get_slice(copy_tidx)
+            smem_thr_copy_K = smem_tiled_copy_K.get_slice(copy_tidx)
+            smem_thr_copy_V = smem_tiled_copy_V.get_slice(copy_tidx)
             tSsQ = smem_thr_copy_Q.partition_S(sQ)
             tSrQ_copy_view = smem_thr_copy_Q.retile(tSrQ)
             tSsK = smem_thr_copy_K.partition_S(sK)
             tSrK_copy_view = smem_thr_copy_K.retile(tSrK)
             tOsVt = smem_thr_copy_V.partition_S(sVt)
             tOrVt_copy_view = smem_thr_copy_V.retile(tOrVt)
+            if cutlass.const_expr(self.use_tma_kv):
+                tSsK_pipe = smem_thr_copy_K.partition_S(sK_tma)
+                tOsVt_pipe = smem_thr_copy_V.partition_S(sVt_tma)
 
             mcQ = cute.make_identity_tensor((seqlen_q, self.head_dim_padded))
             mcKV = cute.make_identity_tensor((seqlen_q, self.head_dim_padded))
@@ -388,16 +402,24 @@ class FlashAttention2VarlenSm80:
             tQcQ = gmem_thr_copy_QKV.partition_S(cQ)
             tKVcKV = gmem_thr_copy_QKV.partition_S(cKV)
 
-            for m in cutlass.range_constexpr(cute.size(tQsQ.shape[1])):
-                if cute.elem_less(tQcQ[0, m, 0][0], seqlen_q):
-                    cute.copy(gmem_tiled_copy_QKV, tQgQ[None, m, None], tQsQ[None, m, None])
-                else:
-                    tQsQ[None, m, None].fill(0)
-            for n in cutlass.range_constexpr(cute.size(tKsK.shape[1])):
-                if cute.elem_less(tKVcKV[0, n, 0][0], seqlen_q):
-                    cute.copy(gmem_tiled_copy_QKV, tKgK[None, n, None, n_block], tKsK[None, n, None])
-                else:
-                    tKsK[None, n, None].fill(0)
+            if cutlass.const_expr(self.use_tma_kv):
+                if warp_idx >= self.num_producer_warps:
+                    for m in cutlass.range_constexpr(cute.size(tQsQ.shape[1])):
+                        if cute.elem_less(tQcQ[0, m, 0][0], seqlen_q):
+                            cute.copy(gmem_tiled_copy_QKV, tQgQ[None, m, None], tQsQ[None, m, None])
+                        else:
+                            tQsQ[None, m, None].fill(0)
+            else:
+                for m in cutlass.range_constexpr(cute.size(tQsQ.shape[1])):
+                    if cute.elem_less(tQcQ[0, m, 0][0], seqlen_q):
+                        cute.copy(gmem_tiled_copy_QKV, tQgQ[None, m, None], tQsQ[None, m, None])
+                    else:
+                        tQsQ[None, m, None].fill(0)
+                for n in cutlass.range_constexpr(cute.size(tKsK.shape[1])):
+                    if cute.elem_less(tKVcKV[0, n, 0][0], seqlen_q):
+                        cute.copy(gmem_tiled_copy_QKV, tKgK[None, n, None, n_block], tKsK[None, n, None])
+                    else:
+                        tKsK[None, n, None].fill(0)
             cute.arch.cp_async_commit_group()
 
             row_max = cute.make_fragment((acc_O.shape[0][0] * acc_O.shape[1]), Float32)
@@ -428,58 +450,301 @@ class FlashAttention2VarlenSm80:
                 tVgV_tma=tVgV_tma if cutlass.const_expr(self.use_tma_kv) else None,
                 tVsV_tma=tVsV_tma if cutlass.const_expr(self.use_tma_kv) else None,
                 mbar_ptr=mbar_ptr,
-                tma_k_bytes=cute.size_in_bytes(self.dtype, sK_layout) if cutlass.const_expr(self.use_tma_kv) else 0,
-                tma_v_bytes=cute.size_in_bytes(self.dtype, sV_layout) if cutlass.const_expr(self.use_tma_kv) else 0,
+                tma_k_bytes=cute.size_in_bytes(self.dtype, sK.layout) if cutlass.const_expr(self.use_tma_kv) else 0,
+                tma_v_bytes=cute.size_in_bytes(self.dtype, sV.layout) if cutlass.const_expr(self.use_tma_kv) else 0,
                 smem_tiled_copy_Q=smem_tiled_copy_Q,
                 smem_tiled_copy_K=smem_tiled_copy_K,
                 smem_tiled_copy_V=smem_tiled_copy_V,
                 tSsQ=tSsQ,
                 tSrQ_copy_view=tSrQ_copy_view,
                 tSsK=tSsK,
+                tSsK_pipe=tSsK_pipe if cutlass.const_expr(self.use_tma_kv) else None,
                 tSrK_copy_view=tSrK_copy_view,
                 tOsVt=tOsVt,
+                tOsVt_pipe=tOsVt_pipe if cutlass.const_expr(self.use_tma_kv) else None,
                 tOrVt_copy_view=tOrVt_copy_view,
                 row_max=row_max,
                 row_sum=row_sum,
                 softmax_scale_log2=softmax_scale_log2,
             )
 
-            mask_steps = cute.ceil_div(self.tile_m, self.tile_n) if self.is_causal else 1
-            for n_tile in cutlass.range_constexpr(mask_steps):
-                n_block = n_block_max - n_tile - 1
-                params.n_block = n_block
-                if (not self.is_causal) or n_block >= 0:
-                    self.compute_one_n_block(params, is_first_n_block=(n_tile == 0), in_mask_steps=True)
-            for n_tile in range(mask_steps, n_block_max, 1):
-                n_block = n_block_max - n_tile - 1
-                params.n_block = n_block
-                self.compute_one_n_block(params, is_first_n_block=False, in_mask_steps=(True if self.is_causal else False))
+            if cutlass.const_expr(self.use_tma_kv):
+                self.compute_tma_pipeline(params, n_block_max, warp_idx)
+            else:
+                mask_steps = cute.ceil_div(self.tile_m, self.tile_n) if self.is_causal else 1
+                for n_tile in cutlass.range_constexpr(mask_steps):
+                    n_block = n_block_max - n_tile - 1
+                    params.n_block = n_block
+                    if (not self.is_causal) or n_block >= 0:
+                        self.compute_one_n_block(params, is_first_n_block=(n_tile == 0), in_mask_steps=True)
+                for n_tile in range(mask_steps, n_block_max, 1):
+                    n_block = n_block_max - n_tile - 1
+                    params.n_block = n_block
+                    self.compute_one_n_block(params, is_first_n_block=False, in_mask_steps=(True if self.is_causal else False))
 
-            self.normalize_softmax(acc_O, row_sum)
+            if cutlass.const_expr(not self.use_tma_kv):
+                self.normalize_softmax(acc_O, row_sum)
+            elif warp_idx >= self.num_producer_warps:
+                self.normalize_softmax(acc_O, row_sum)
 
             rO = cute.make_fragment_like(acc_O, self.dtype)
             rO.store(acc_O.load().to(self.dtype))
             sO = cute.make_tensor(sQ.iterator, sO_layout)
             smem_copy_atom_O = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.dtype)
             smem_tiled_copy_O = cute.make_tiled_copy_C(smem_copy_atom_O, tiled_mma)
-            smem_thr_copy_O = smem_tiled_copy_O.get_slice(tidx)
+            smem_thr_copy_O = smem_tiled_copy_O.get_slice(copy_tidx)
             taccOrO = smem_thr_copy_O.retile(rO)
             taccOsO = smem_thr_copy_O.partition_D(sO)
-            cute.copy(smem_copy_atom_O, taccOrO, taccOsO)
+            if cutlass.const_expr(self.use_tma_kv):
+                if warp_idx >= self.num_producer_warps:
+                    cute.copy(smem_copy_atom_O, taccOrO, taccOsO)
+            else:
+                cute.copy(smem_copy_atom_O, taccOrO, taccOsO)
 
             gO = cute.local_tile(o_seq, (self.tile_m, self.head_dim_padded), (m_block, 0))
-            gmem_thr_copy_O = gmem_tiled_copy_O.get_slice(tidx)
+            gmem_thr_copy_O = gmem_tiled_copy_O.get_slice(copy_tidx)
             tOsO = gmem_thr_copy_O.partition_S(sO)
             tOgO = gmem_thr_copy_O.partition_D(gO)
             tOrO = cute.make_fragment_like(tOgO, self.dtype)
             cute.arch.barrier()
-            cute.copy(gmem_tiled_copy_O, tOsO, tOrO)
+            if cutlass.const_expr(self.use_tma_kv):
+                if warp_idx >= self.num_producer_warps:
+                    cute.copy(gmem_tiled_copy_O, tOsO, tOrO)
+            else:
+                cute.copy(gmem_tiled_copy_O, tOsO, tOrO)
 
             cO = cute.local_tile(cute.make_identity_tensor((seqlen_q, self.head_dim_padded)), (self.tile_m, self.head_dim_padded), (m_block, 0))
             tOcO = gmem_thr_copy_O.partition_D(cO)
-            for rest_m in cutlass.range_constexpr(cute.size(tOgO.shape[1])):
-                if cute.elem_less(tOcO[0, rest_m, 0][0], seqlen_q):
-                    cute.copy(gmem_tiled_copy_O, tOrO[None, rest_m, None], tOgO[None, rest_m, None])
+            if cutlass.const_expr(self.use_tma_kv):
+                if warp_idx >= self.num_producer_warps:
+                    for rest_m in cutlass.range_constexpr(cute.size(tOgO.shape[1])):
+                        if cute.elem_less(tOcO[0, rest_m, 0][0], seqlen_q):
+                            cute.copy(gmem_tiled_copy_O, tOrO[None, rest_m, None], tOgO[None, rest_m, None])
+            else:
+                for rest_m in cutlass.range_constexpr(cute.size(tOgO.shape[1])):
+                    if cute.elem_less(tOcO[0, rest_m, 0][0], seqlen_q):
+                        cute.copy(gmem_tiled_copy_O, tOrO[None, rest_m, None], tOgO[None, rest_m, None])
+
+    @cute.jit
+    def load_tma_partitioned(
+        self,
+        tma_atom: cute.CopyAtom,
+        tXgX_tma: cute.Tensor,
+        tXsX_tma: cute.Tensor,
+        n_block: Int32,
+        stage: Int32,
+        tma_bar_ptr: cutlass.Pointer,
+    ):
+        cute.copy(
+            tma_atom,
+            tXgX_tma[None, n_block],
+            tXsX_tma[None, stage],
+            tma_bar_ptr=tma_bar_ptr,
+        )
+
+    @cute.jit
+    def compute_tma_pipeline(self, params: SimpleNamespace, n_block_max: Int32, warp_idx: Int32):
+        cute.arch.cp_async_wait_group(0)
+        cute.arch.barrier()
+
+        producer_group = CooperativeGroup(Agent.Thread)
+        consumer_group = CooperativeGroup(Agent.Thread, self.num_warps)
+        pipeline_K = PipelineTmaAsync.create(
+            num_stages=self.num_tma_stages,
+            producer_group=producer_group,
+            consumer_group=consumer_group,
+            tx_count=params.tma_k_bytes,
+            barrier_storage=params.mbar_ptr,
+            defer_sync=True,
+        )
+        pipeline_V = PipelineTmaAsync.create(
+            num_stages=self.num_tma_stages,
+            producer_group=producer_group,
+            consumer_group=consumer_group,
+            tx_count=params.tma_v_bytes,
+            barrier_storage=params.mbar_ptr,
+            defer_sync=False,
+        )
+
+        if warp_idx < self.num_producer_warps:
+            producer_state_kv = make_pipeline_state(PipelineUserType.Producer, self.num_tma_stages)
+            for n_tile in cutlass.range(n_block_max):
+                n_block_to_load = n_block_max - 1 - n_tile
+                pipeline_K.producer_acquire(producer_state_kv)
+                self.load_tma_partitioned(
+                    params.tma_atom_K,
+                    params.tKgK_tma,
+                    params.tKsK_tma,
+                    n_block_to_load,
+                    producer_state_kv.index,
+                    pipeline_K.producer_get_barrier(producer_state_kv),
+                )
+                pipeline_K.producer_commit(producer_state_kv)
+                producer_state_kv.advance()
+
+                pipeline_V.producer_acquire(producer_state_kv)
+                self.load_tma_partitioned(
+                    params.tma_atom_V,
+                    params.tVgV_tma,
+                    params.tVsV_tma,
+                    n_block_to_load,
+                    producer_state_kv.index,
+                    pipeline_V.producer_get_barrier(producer_state_kv),
+                )
+                pipeline_V.producer_commit(producer_state_kv)
+                producer_state_kv.advance()
+        else:
+            consumer_state_kv = make_pipeline_state(PipelineUserType.Consumer, self.num_tma_stages)
+
+            for k in cutlass.range_constexpr(cute.size(params.tSsQ.shape[2])):
+                cute.copy(
+                    params.smem_tiled_copy_Q,
+                    params.tSsQ[None, None, k],
+                    params.tSrQ_copy_view[None, None, k],
+                )
+
+            params.n_block = n_block_max - 1
+            pipeline_K.consumer_wait(
+                consumer_state_kv,
+                pipeline_K.consumer_try_wait(consumer_state_kv),
+            )
+            stage_k = consumer_state_kv.index
+
+            acc_shape_S = params.thr_mma.partition_shape_C((self.tile_m, self.tile_n))
+            acc_S = cute.make_fragment(acc_shape_S, Float32)
+            acc_S.fill(0.0)
+            for k in cutlass.range_constexpr(cute.size(params.tSsQ.shape[2])):
+                cute.copy(
+                    params.smem_tiled_copy_K,
+                    params.tSsK_pipe[None, None, k, stage_k],
+                    params.tSrK_copy_view[None, None, k],
+                )
+                cute.gemm(
+                    params.tiled_mma,
+                    acc_S,
+                    params.tSrQ[None, None, k],
+                    params.tSrK[None, None, k],
+                    acc_S,
+                )
+
+            pipeline_K.consumer_release(consumer_state_kv)
+            consumer_state_kv.advance()
+            v_wait_token = pipeline_V.consumer_try_wait(consumer_state_kv)
+
+            self.softmax_rescale_O(
+                params,
+                acc_S,
+                is_first_n_block=True,
+                in_mask_steps=True,
+            )
+
+            pipeline_V.consumer_wait(consumer_state_kv, v_wait_token)
+            stage_v = consumer_state_kv.index
+
+            rP = cute.make_fragment_like(acc_S, self.dtype)
+            rP.store(acc_S.load().to(self.dtype))
+            rP_layout_divided = cute.logical_divide(rP.layout, (None, None, 2))
+            rP_mma_view = cute.make_layout(
+                (
+                    (rP_layout_divided.shape[0], rP_layout_divided.shape[2][0]),
+                    rP_layout_divided.shape[1],
+                    rP_layout_divided.shape[2][1],
+                ),
+                stride=(
+                    (rP_layout_divided.stride[0], rP_layout_divided.stride[2][0]),
+                    rP_layout_divided.stride[1],
+                    rP_layout_divided.stride[2][1],
+                ),
+            )
+            tOrS = cute.make_tensor(rP.iterator, rP_mma_view)
+            for k in cutlass.range_constexpr(cute.size(tOrS.shape[2])):
+                cute.copy(
+                    params.smem_tiled_copy_V,
+                    params.tOsVt_pipe[None, None, k, stage_v],
+                    params.tOrVt_copy_view[None, None, k],
+                )
+                cute.gemm(
+                    params.tiled_mma,
+                    params.acc_O,
+                    tOrS[None, None, k],
+                    params.tOrVt[None, None, k],
+                    params.acc_O,
+                )
+
+            pipeline_V.consumer_release(consumer_state_kv)
+            consumer_state_kv.advance()
+
+            for n_tile in cutlass.range(n_block_max - 1):
+                params.n_block = n_block_max - 2 - n_tile
+                pipeline_K.consumer_wait(
+                    consumer_state_kv,
+                    pipeline_K.consumer_try_wait(consumer_state_kv),
+                )
+                stage_k = consumer_state_kv.index
+
+                acc_shape_S = params.thr_mma.partition_shape_C((self.tile_m, self.tile_n))
+                acc_S = cute.make_fragment(acc_shape_S, Float32)
+                acc_S.fill(0.0)
+                for k in cutlass.range_constexpr(cute.size(params.tSsQ.shape[2])):
+                    cute.copy(
+                        params.smem_tiled_copy_K,
+                        params.tSsK_pipe[None, None, k, stage_k],
+                        params.tSrK_copy_view[None, None, k],
+                    )
+                    cute.gemm(
+                        params.tiled_mma,
+                        acc_S,
+                        params.tSrQ[None, None, k],
+                        params.tSrK[None, None, k],
+                        acc_S,
+                    )
+
+                pipeline_K.consumer_release(consumer_state_kv)
+                consumer_state_kv.advance()
+                v_wait_token = pipeline_V.consumer_try_wait(consumer_state_kv)
+
+                self.softmax_rescale_O(
+                    params,
+                    acc_S,
+                    is_first_n_block=False,
+                    in_mask_steps=False,
+                )
+
+                pipeline_V.consumer_wait(consumer_state_kv, v_wait_token)
+                stage_v = consumer_state_kv.index
+
+                rP = cute.make_fragment_like(acc_S, self.dtype)
+                rP.store(acc_S.load().to(self.dtype))
+                rP_layout_divided = cute.logical_divide(rP.layout, (None, None, 2))
+                rP_mma_view = cute.make_layout(
+                    (
+                        (rP_layout_divided.shape[0], rP_layout_divided.shape[2][0]),
+                        rP_layout_divided.shape[1],
+                        rP_layout_divided.shape[2][1],
+                    ),
+                    stride=(
+                        (rP_layout_divided.stride[0], rP_layout_divided.stride[2][0]),
+                        rP_layout_divided.stride[1],
+                        rP_layout_divided.stride[2][1],
+                    ),
+                )
+                tOrS = cute.make_tensor(rP.iterator, rP_mma_view)
+                for k in cutlass.range_constexpr(cute.size(tOrS.shape[2])):
+                    cute.copy(
+                        params.smem_tiled_copy_V,
+                        params.tOsVt_pipe[None, None, k, stage_v],
+                        params.tOrVt_copy_view[None, None, k],
+                    )
+                    cute.gemm(
+                        params.tiled_mma,
+                        params.acc_O,
+                        tOrS[None, None, k],
+                        params.tOrVt[None, None, k],
+                        params.acc_O,
+                    )
+
+                pipeline_V.consumer_release(consumer_state_kv)
+                consumer_state_kv.advance()
 
     @cute.jit
     def load_tma_full_tile(

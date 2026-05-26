@@ -16,6 +16,8 @@ typedef int (*thin_launch_strided_fn)(void*, void*, void*, void*, int, int, int,
 typedef int (*thin_gqa_avail_fn)(void);
 typedef int (*thin_gqa_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, int, int, int*, int, CUstream);
 typedef int (*thin_varlen_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, int, int*, CUstream);
+typedef int (*thin_dense_tma_avail_fn)(void);
+typedef int (*thin_dense_tma_launch_fn)(void*, void*, void*, void*, int, int, int, int, int, int, int, CUstream);
 
 static void *g_vllm_handle = NULL;
 static void *g_bridge_handle = NULL;
@@ -26,6 +28,8 @@ static thin_launch_strided_fn g_thin_launch = NULL;
 static thin_gqa_avail_fn g_thin_gqa_avail = NULL;
 static thin_gqa_launch_fn g_thin_gqa_launch = NULL;
 static thin_varlen_launch_fn g_thin_varlen_launch = NULL;
+static thin_dense_tma_avail_fn g_thin_dense_tma_avail = NULL;
+static thin_dense_tma_launch_fn g_thin_dense_tma_launch = NULL;
 static int g_init_done = 0;
 
 static int *g_cu_seqlens = NULL;
@@ -59,6 +63,8 @@ static void fa2_init(void) {
             g_thin_gqa_avail = (thin_gqa_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_gqa_available");
             g_thin_gqa_launch = (thin_gqa_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_gqa_launch");
             g_thin_varlen_launch = (thin_varlen_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_launch_varlen");
+            g_thin_dense_tma_avail = (thin_dense_tma_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_dense_tma_available");
+            g_thin_dense_tma_launch = (thin_dense_tma_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_launch_dense_tma");
             fprintf(stderr, "FA2 CuteDSL: loaded direct-link kernel\n");
             return;
         }
@@ -77,6 +83,8 @@ static void fa2_init(void) {
         g_thin_gqa_avail = (thin_gqa_avail_fn)dlsym(th, "thin_fa2_gqa_available");
         g_thin_gqa_launch = (thin_gqa_launch_fn)dlsym(th, "thin_fa2_gqa_launch");
         g_thin_varlen_launch = (thin_varlen_launch_fn)dlsym(th, "thin_fa2_varlen_launch");
+        g_thin_dense_tma_avail = NULL;
+        g_thin_dense_tma_launch = NULL;
         if (g_thin_avail && g_thin_avail()) {
             fprintf(stderr, "FA2 thin: loaded (gqa=%d)\n", g_thin_gqa_avail ? g_thin_gqa_avail() : 0);
             return;
@@ -84,6 +92,7 @@ static void fa2_init(void) {
         fprintf(stderr, "FA2 thin: not available, falling back to bridge\n");
         dlclose(th); g_thin_avail = NULL; g_thin_launch = NULL;
         g_thin_gqa_avail = NULL; g_thin_gqa_launch = NULL;
+        g_thin_dense_tma_avail = NULL; g_thin_dense_tma_launch = NULL;
     }
 
     const char *bp = "build/libflash_fwd_bridge.so";
@@ -183,5 +192,25 @@ int flash_fwd_vllm_launch_varlen(
                                   num_heads, head_dim,
                                   q_row_stride, k_row_stride, v_row_stride,
                                   num_seqs, d_cu_seqlens, (CUstream)0);
+    return (rc == 0) ? 1 : 0;
+}
+
+int flash_fwd_vllm_dense_tma_available(void) {
+    fa2_init();
+    return (g_thin_dense_tma_avail && g_thin_dense_tma_avail() && g_thin_dense_tma_launch) ? 1 : 0;
+}
+
+int flash_fwd_vllm_launch_dense_tma(
+    void *q, void *k, void *v, void *out,
+    int num_seqs, int seq_len,
+    int num_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_row_stride)
+{
+    fa2_init();
+    if (!g_thin_dense_tma_launch || head_dim != 64 || num_seqs <= 0 || seq_len <= 0) return 0;
+    int rc = g_thin_dense_tma_launch(q, k, v, out, num_seqs, seq_len,
+                                     num_heads, head_dim,
+                                     q_row_stride, k_row_stride, v_row_stride,
+                                     (CUstream)0);
     return (rc == 0) ? 1 : 0;
 }

@@ -36,6 +36,13 @@ int flash_fwd_vllm_launch_varlen(
     int num_seqs,
     int *d_cu_seqlens);
 
+int flash_fwd_vllm_dense_tma_available(void);
+int flash_fwd_vllm_launch_dense_tma(
+    void *q, void *k, void *v, void *out,
+    int num_seqs, int seq_len,
+    int num_heads, int head_dim,
+    int q_row_stride, int k_row_stride, int v_row_stride);
+
 #ifdef __cplusplus
 }
 #endif

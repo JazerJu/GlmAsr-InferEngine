@@ -14,4 +14,8 @@ audio_ref.bin
 !README.md
 scheduler_test_bin
 best_rec/
-nsys_rec/
+nsys_rec/encoder_attn_bench
+tma_copy_bench
+.codex
+nsys_rec/*.ncu-rep
+nsys_rec/*.nsys-rep
