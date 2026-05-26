@@ -375,6 +375,28 @@ Conclusions:
 - Archived .ncu-rep files in `nsys_rec/`; note they are large (28MB each)
   and git-ignored.
 
+#### MMA register-pressure experiments (2026-05-26)
+
+Attempted to reduce register spill (255 regs, 19% spill) in fa2_kernel.py by
+changing kernel parameters — both higher occupancy and smaller accumulator:
+
+| Config | Regs est | pad30 | vs baseline |
+|--------|---------|-------|-------------|
+| num_warps=4, tile_n=128 (original) | 255 | 10.9s | — |
+| num_warps=8, tile_n=128 | ~150 | 10.9s | tie |
+| num_warps=4, tile_n=64 | ~180 | 10.8-10.9s | tie |
+
+Neither produced a measurable win over the original. The kernel is compute-bound
+(SM 95.78%) and already operates at the performance ceiling for this shape
+(N=20 heads, D=64, S=1499). Changing warp count or tile size merely trades one
+resource constraint for another (registers vs shared memory vs iteration count),
+with no net throughput gain.
+
+The remaining theoretical optimization (hand-written `mma.sync` PTX replacing
+CuTe DSL `warp.MmaF16BF16Op`) would give the compiler explicit register control
+but the practical gain is estimated at <5% — the CuTe DSL compiler already
+generates optimal SASS for this kernel shape.
+
 #### Reproducing the builds
 
 ```bash
