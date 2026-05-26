@@ -48,6 +48,14 @@ void rope_decoder_batched(__nv_bfloat16 *buf,
                           const int *cu_seqlens,
                           int num_seqs, int max_seq_len,
                           int n_heads, int head_dim);
+void split_packed_qkv_rope_decoder_batched(__nv_bfloat16 *q_dst,
+                                           __nv_bfloat16 *k_dst,
+                                           __nv_bfloat16 *v_dst,
+                                           const __nv_bfloat16 *packed,
+                                           const int *cu_seqlens,
+                                           int num_seqs, int max_seq_len,
+                                           int num_heads, int num_kv_heads,
+                                           int head_dim);
 void embedding_lookup(__nv_bfloat16 *out, const __nv_bfloat16 *table,
                       const int *ids, int n, int dim);
 

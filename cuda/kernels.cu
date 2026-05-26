@@ -624,6 +624,88 @@ void rope_decoder_batched(__nv_bfloat16 *buf,
     CUDA_CHECK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(128)
+split_packed_qkv_rope_decoder_batched_kernel(
+    __nv_bfloat16 *q_dst,
+    __nv_bfloat16 *k_dst,
+    __nv_bfloat16 *v_dst,
+    const __nv_bfloat16 *packed,
+    const float * __restrict__ cos_table,
+    const float * __restrict__ sin_table,
+    const int * __restrict__ cu_seqlens,
+    int num_seqs,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int half_dim)
+{
+    int d = threadIdx.x;
+    int head = blockIdx.x;
+    int t_in_seq = blockIdx.y;
+    int seq = blockIdx.z;
+
+    if (seq >= num_seqs) return;
+    int seq_start = cu_seqlens[seq];
+    int seq_end = cu_seqlens[seq + 1];
+    int slen = seq_end - seq_start;
+    if (t_in_seq >= slen) return;
+
+    int row = seq_start + t_in_seq;
+    int hidden_dim = num_heads * head_dim;
+    int kv_hidden = num_kv_heads * head_dim;
+    int packed_cols = hidden_dim + 2 * kv_hidden;
+    const __nv_bfloat16 *src = packed + (size_t)row * packed_cols;
+    float c = d < half_dim ? cos_table[t_in_seq * half_dim + d] : 0.0f;
+    float s_val = d < half_dim ? sin_table[t_in_seq * half_dim + d] : 0.0f;
+
+    if (head < num_heads && d < half_dim) {
+        const __nv_bfloat16 *q_src = src + head * head_dim;
+        __nv_bfloat16 *q_out = q_dst + (size_t)row * hidden_dim + head * head_dim;
+        float v0 = __bfloat162float(q_src[d]);
+        float v1 = __bfloat162float(q_src[d + half_dim]);
+        q_out[d] = __float2bfloat16(v0 * c - v1 * s_val);
+        q_out[d + half_dim] = __float2bfloat16(v0 * s_val + v1 * c);
+    }
+
+    if (head < num_kv_heads) {
+        const __nv_bfloat16 *k_src = src + hidden_dim + head * head_dim;
+        const __nv_bfloat16 *v_src = src + hidden_dim + kv_hidden + head * head_dim;
+        __nv_bfloat16 *k_out = k_dst + (size_t)row * kv_hidden + head * head_dim;
+        __nv_bfloat16 *v_out = v_dst + (size_t)row * kv_hidden + head * head_dim;
+        if (d < half_dim) {
+            float v0 = __bfloat162float(k_src[d]);
+            float v1 = __bfloat162float(k_src[d + half_dim]);
+            k_out[d] = __float2bfloat16(v0 * c - v1 * s_val);
+            k_out[d + half_dim] = __float2bfloat16(v0 * s_val + v1 * c);
+        }
+        if (d < head_dim) {
+            v_out[d] = v_src[d];
+        }
+    }
+}
+
+void split_packed_qkv_rope_decoder_batched(__nv_bfloat16 *q_dst,
+                                           __nv_bfloat16 *k_dst,
+                                           __nv_bfloat16 *v_dst,
+                                           const __nv_bfloat16 *packed,
+                                           const int *cu_seqlens,
+                                           int num_seqs,
+                                           int max_seq_len,
+                                           int num_heads,
+                                           int num_kv_heads,
+                                           int head_dim)
+{
+    if (num_seqs <= 0 || max_seq_len <= 0) return;
+    int half_dim = head_dim / 2;
+    dec_rope_ensure_table(max_seq_len + 1);
+    dim3 block(head_dim);
+    dim3 grid(num_heads, max_seq_len, num_seqs);
+    split_packed_qkv_rope_decoder_batched_kernel<<<grid, block>>>(
+        q_dst, k_dst, v_dst, packed, d_dec_rope_cos, d_dec_rope_sin,
+        cu_seqlens, num_seqs, num_heads, num_kv_heads, head_dim, half_dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 /* ============================================================================
  * Embedding lookup: out[i] = table[ids[i]]
  * ============================================================================ */

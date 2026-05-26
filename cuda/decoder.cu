@@ -648,6 +648,31 @@ __global__ void split_packed_halves_kernel(
     dst1[(size_t)row * cols + col] = row_ptr[cols + col];
 }
 
+__global__ void split_packed_qkv_kernel(
+    __nv_bfloat16 *q_dst,
+    __nv_bfloat16 *k_dst,
+    __nv_bfloat16 *v_dst,
+    const __nv_bfloat16 *src,
+    int rows,
+    int hidden_dim,
+    int kv_hidden)
+{
+    int packed_cols = hidden_dim + 2 * kv_hidden;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * packed_cols;
+    if (idx >= total) return;
+    int row = idx / packed_cols;
+    int col = idx - row * packed_cols;
+    const __nv_bfloat16 *row_ptr = src + (size_t)row * packed_cols;
+    if (col < hidden_dim) {
+        q_dst[(size_t)row * hidden_dim + col] = row_ptr[col];
+    } else if (col < hidden_dim + kv_hidden) {
+        k_dst[(size_t)row * kv_hidden + (col - hidden_dim)] = row_ptr[col];
+    } else {
+        v_dst[(size_t)row * kv_hidden + (col - hidden_dim - kv_hidden)] = row_ptr[col];
+    }
+}
+
 __global__ void split_packed_kv_rope_single_token_kernel(
     __nv_bfloat16 *k_dst,
     __nv_bfloat16 *v_dst,
@@ -949,6 +974,41 @@ static int linear_proj_pair_same_input(
                         N, K);
 
     bf16_linear(handle, out_packed, x, weight0_scratch, NULL, M, 2 * N, K);
+    return 1;
+}
+
+static int linear_proj_triple_same_input_bf16(
+    cublasHandle_t handle,
+    __nv_bfloat16 *out_packed,
+    __nv_bfloat16 *weight_scratch,
+    const __nv_bfloat16 *x,
+    const WeightStore *ws,
+    const char *w0_name,
+    const char *w1_name,
+    const char *w2_name,
+    int M, int N0, int N1, int K)
+{
+    const Tensor *tw0 = wget(ws, w0_name);
+    const Tensor *tw1 = wget(ws, w1_name);
+    const Tensor *tw2 = wget(ws, w2_name);
+    if (tw0->dtype != DTYPE_BF16 || tw1->dtype != DTYPE_BF16 || tw2->dtype != DTYPE_BF16) {
+        return 0;
+    }
+    if (weight_scratch == NULL) return 0;
+
+    __nv_bfloat16 *weight0_scratch = weight_scratch;
+    __nv_bfloat16 *weight1_scratch = weight_scratch + (size_t)N0 * K;
+    __nv_bfloat16 *weight2_scratch = weight1_scratch + (size_t)N1 * K;
+    CUDA_CHECK(cudaMemcpy(weight0_scratch, tw0->data,
+                          (size_t)N0 * K * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(weight1_scratch, tw1->data,
+                          (size_t)N1 * K * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToDevice));
+    CUDA_CHECK(cudaMemcpy(weight2_scratch, tw2->data,
+                          (size_t)N1 * K * sizeof(__nv_bfloat16),
+                          cudaMemcpyDeviceToDevice));
+    bf16_linear(handle, out_packed, x, weight0_scratch, NULL, M, N0 + 2 * N1, K);
     return 1;
 }
 
@@ -1266,18 +1326,19 @@ void decoder_prefill_paged_batched(
         const Tensor *tw = wget(ws, w);
         rmsnorm(layer_out, layer_out, (__nv_bfloat16 *)tw->data, 1e-5f, total_tokens, hidden_dim);
 
-        snprintf(w,   sizeof(w),   "language_model.model.layers.%d.self_attn.q_proj.weight",     layer);
-        snprintf(ws_n,sizeof(ws_n),"language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
-        snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
-        snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
-        snprintf(pre, sizeof(pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
-        linear_proj(handle, d_dec_hidden_buf, scratch.weight0, scratch.aux, layer_out, ws,
-                 w, ws_n, ws2, in_s, pre, total_tokens, hidden_dim, hidden_dim, true);
-
+        int qkv_rope_done = 0;
         {
+            char q_w[256], q_ws[256], q_ws2[256], q_in[256], q_pre[256];
             char k_w[256], k_ws[256], k_ws2[256], k_in[256], k_pre[256];
             char v_w[256], v_ws[256], v_ws2[256], v_in[256], v_pre[256];
+            int fused_qkv = 0;
             int fused_kv = 0;
+
+            snprintf(q_w,   sizeof(q_w),   "language_model.model.layers.%d.self_attn.q_proj.weight", layer);
+            snprintf(q_ws,  sizeof(q_ws),  "language_model.model.layers.%d.self_attn.q_proj.weight_scale", layer);
+            snprintf(q_ws2, sizeof(q_ws2), "language_model.model.layers.%d.self_attn.q_proj.weight_scale_2", layer);
+            snprintf(q_in,  sizeof(q_in),  "language_model.model.layers.%d.self_attn.q_proj.input_scale", layer);
+            snprintf(q_pre, sizeof(q_pre), "language_model.model.layers.%d.self_attn.q_proj.pre_quant_scale", layer);
 
             snprintf(k_w,   sizeof(k_w),   "language_model.model.layers.%d.self_attn.k_proj.weight", layer);
             snprintf(k_ws,  sizeof(k_ws),  "language_model.model.layers.%d.self_attn.k_proj.weight_scale", layer);
@@ -1291,20 +1352,41 @@ void decoder_prefill_paged_batched(
             snprintf(v_in,  sizeof(v_in),  "language_model.model.layers.%d.self_attn.v_proj.input_scale", layer);
             snprintf(v_pre, sizeof(v_pre), "language_model.model.layers.%d.self_attn.v_proj.pre_quant_scale", layer);
 
-            fused_kv = linear_proj_pair_same_input(handle, d_dec_gate_up_packed, scratch.weight0, layer_out, ws,
-                                                   k_w, k_ws, k_ws2, k_pre,
-                                                   v_w, v_ws, v_ws2, v_pre,
-                                                   total_tokens, kv_hidden, hidden_dim);
-            if (fused_kv) {
-                int total_kv = total_tokens * kv_hidden;
-                split_packed_halves_kernel<<<(total_kv + 255) / 256, 256>>>(
-                    d_dec_k_buf, d_dec_v_buf, d_dec_gate_up_packed, total_tokens, kv_hidden);
-                CUDA_CHECK(cudaGetLastError());
+            fused_qkv = linear_proj_triple_same_input_bf16(
+                handle, d_dec_gate_up_packed, scratch.weight0, layer_out, ws,
+                q_w, k_w, v_w, total_tokens, hidden_dim, kv_hidden, hidden_dim);
+            if (fused_qkv) {
+                if (use_dec_fa2) {
+                    split_packed_qkv_rope_decoder_batched(
+                        d_dec_hidden_buf, d_dec_k_buf, d_dec_v_buf,
+                        d_dec_gate_up_packed, d_dec_cu_seqlens,
+                        num_seqs, max_seq_len, num_heads, num_kv_heads, head_dim);
+                    qkv_rope_done = 1;
+                } else {
+                    int total_qkv = total_tokens * (hidden_dim + 2 * kv_hidden);
+                    split_packed_qkv_kernel<<<(total_qkv + 255) / 256, 256>>>(
+                        d_dec_hidden_buf, d_dec_k_buf, d_dec_v_buf,
+                        d_dec_gate_up_packed, total_tokens, hidden_dim, kv_hidden);
+                    CUDA_CHECK(cudaGetLastError());
+                }
             } else {
+                linear_proj(handle, d_dec_hidden_buf, scratch.weight0, scratch.aux, layer_out, ws,
+                         q_w, q_ws, q_ws2, q_in, q_pre, total_tokens, hidden_dim, hidden_dim, true);
+                fused_kv = linear_proj_pair_same_input(handle, d_dec_gate_up_packed, scratch.weight0, layer_out, ws,
+                                                       k_w, k_ws, k_ws2, k_pre,
+                                                       v_w, v_ws, v_ws2, v_pre,
+                                                       total_tokens, kv_hidden, hidden_dim);
+                if (fused_kv) {
+                    int total_kv = total_tokens * kv_hidden;
+                    split_packed_halves_kernel<<<(total_kv + 255) / 256, 256>>>(
+                        d_dec_k_buf, d_dec_v_buf, d_dec_gate_up_packed, total_tokens, kv_hidden);
+                    CUDA_CHECK(cudaGetLastError());
+                } else {
                 linear_proj(handle, d_dec_k_buf, scratch.weight0, scratch.aux, layer_out, ws,
                          k_w, k_ws, k_ws2, k_in, k_pre, total_tokens, kv_hidden, hidden_dim, true);
                 linear_proj(handle, d_dec_v_buf, scratch.weight0, scratch.aux, layer_out, ws,
                          v_w, v_ws, v_ws2, v_in, v_pre, total_tokens, kv_hidden, hidden_dim, true);
+                }
             }
         }
         if (profiling_enabled) {
@@ -1316,10 +1398,12 @@ void decoder_prefill_paged_batched(
 
         if (use_dec_fa2) {
             /* Batched RoPE: one launch for Q, one for K (vs 2*num_seqs per layer) */
-            rope_decoder_batched(d_dec_hidden_buf, d_dec_cu_seqlens,
-                                 num_seqs, max_seq_len, num_heads, head_dim);
-            rope_decoder_batched(d_dec_k_buf, d_dec_cu_seqlens,
-                                 num_seqs, max_seq_len, num_kv_heads, head_dim);
+            if (!qkv_rope_done) {
+                rope_decoder_batched(d_dec_hidden_buf, d_dec_cu_seqlens,
+                                     num_seqs, max_seq_len, num_heads, head_dim);
+                rope_decoder_batched(d_dec_k_buf, d_dec_cu_seqlens,
+                                     num_seqs, max_seq_len, num_kv_heads, head_dim);
+            }
             int fa2_ok = flash_fwd_vllm_gqa_launch(
                 (void *) d_dec_hidden_buf, (void *) d_dec_k_buf,
                 (void *) d_dec_v_buf, (void *) d_dec_attn_out,
