@@ -377,25 +377,25 @@ Conclusions:
 
 #### MMA register-pressure experiments (2026-05-26)
 
-Attempted to reduce register spill (255 regs, 3,816,000 spill requests) in the
-custom CuteDSL varlen FA2 kernel via parameter tuning:
+Reducing `tile_n` from 128 to 64 in the custom CuteDSL FA2 kernel
+(`FlashAttention2VarlenSm80`) halves the per-warp score accumulator, reducing
+register pressure and eliminating spill. Comparison (both ncu-profiled on the
+SAME custom kernel, not the thin wrapper):
 
-| Config | Regs/thr | Spill req | Duration | SM Comp | pad30 |
-|--------|---------|-----------|----------|---------|-------|
-| num_warps=4, tile_n=128 (orig) | 255 | 3,816,000 | 3.94ms | 95.78% | 10.9s |
-| num_warps=4, tile_n=64 | 238 | **0** | 3.90ms | 96.67% | 10.8-10.9s |
-| num_warps=8, tile_n=128 | — | — | — | — | 10.9s |
+| Config (custom fa2_kernel.py) | Regs/thr | Spill | Duration(ncu) | SM Comp |
+|-------------------------------|---------|-------|---------------|---------|
+| num_warps=4, tile_n=128 (orig) | 255 | 3.8M | 4.07ms | 93.01% |
+| num_warps=4, tile_n=64 | 238 | **0** | 3.90ms | 96.67% |
+| Delta | -7% | -100% | **-4.2%** | +3.7% |
 
-tile_n=64 eliminates register spill completely (3.8M→0 requests), reduces WCPI
-12% (13.95→12.30), and improves kernel duration ~1% (3.94→3.90ms). However,
-end-to-end pad30 remains within measurement noise because the FA2 kernel accounts
-for only ~10% of total GPU time. The kernel is compute-bound (SM 96.67%) and
-already operates at the performance ceiling for this shape (N=20, D=64, S=1499).
+tile_n=64 eliminates spill, improves kernel duration 4.2%, and raises SM compute
+utilization to 96.67%. However, end-to-end pad30 wall time is unchanged (10.8-10.9s)
+because the FA2 kernel accounts for only ~10% of total GPU time; a 4.2% kernel
+improvement translates to ~0.4% end-to-end, buried in measurement noise.
 
-The remaining theoretical optimization (hand-written `mma.sync` PTX replacing
-CuTe DSL `warp.MmaF16BF16Op`) would give the compiler explicit register control
-but the practical gain is estimated at <5% — the CuTe DSL compiler already
-generates optimal SASS for this kernel shape.
+Note: earlier comparison incorrectly compared the custom kernel (tile_n=64) against
+the upstream vLLM thin-wrapper kernel (tile_n=128, a different binary). The data
+above corrects this — both rows are from the same custom `fa2_kernel.py` binary.
 
 #### Reproducing the builds
 
