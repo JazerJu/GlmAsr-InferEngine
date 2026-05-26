@@ -97,6 +97,14 @@ typedef struct {
     bf16_t *ws_d_embed;
     int    *ws_d_single_id;
     int    *ws_d_sr_seq_lens;
+    bf16_t *ws_d_batch_enc;
+    bf16_t *ws_d_batch_concat;
+    bf16_t *ws_d_batch_proj1;
+    bf16_t *ws_d_batch_audio;
+    uint64_t ws_d_batch_enc_capacity;
+    uint64_t ws_d_batch_concat_capacity;
+    uint64_t ws_d_batch_proj1_capacity;
+    uint64_t ws_d_batch_audio_capacity;
     int    *h_decode_prev_ids;
     int    *h_decode_seq_lens;
     int    *h_decode_seq_indices;

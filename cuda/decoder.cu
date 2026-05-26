@@ -356,8 +356,6 @@ static void allocate_decoder_buffers(int token_capacity, int attn_max_seq,
     decoder_note_alloc(residual_bytes);
     CUDA_CHECK(cudaMalloc(&d_dec_gate_buf, gate_bytes));
     decoder_note_alloc(gate_bytes);
-    CUDA_CHECK(cudaMalloc(&d_dec_up_buf, gate_bytes));
-    decoder_note_alloc(gate_bytes);
     CUDA_CHECK(cudaMalloc(&d_dec_gate_up_packed, gate_bytes * 2));
     decoder_note_alloc(gate_bytes * 2);
 
@@ -406,8 +404,10 @@ static void free_decoder_buffers()
     decoder_note_free(residual_bytes);
     cudaFree(d_dec_gate_buf);   d_dec_gate_buf = NULL;
     decoder_note_free(gate_bytes);
-    cudaFree(d_dec_up_buf);     d_dec_up_buf = NULL;
-    decoder_note_free(gate_bytes);
+    if (d_dec_up_buf) {
+        cudaFree(d_dec_up_buf); d_dec_up_buf = NULL;
+        decoder_note_free(gate_bytes);
+    }
     cudaFree(d_dec_gate_up_packed); d_dec_gate_up_packed = NULL;
     decoder_note_free(gate_bytes * 2);
 
@@ -425,6 +425,16 @@ static void free_decoder_buffers()
     decoder_attn_capacity = 0;
 
     dec_buffers_allocated = false;
+}
+
+static void ensure_decoder_up_buf()
+{
+    if (d_dec_up_buf != NULL) {
+        return;
+    }
+    CHECK(decoder_gate_bytes > 0, "decoder up buffer requested before decoder buffers were allocated");
+    CUDA_CHECK(cudaMalloc(&d_dec_up_buf, decoder_gate_bytes));
+    decoder_note_alloc(decoder_gate_bytes);
 }
 
 /* ---- persistent batched-decode buffer management ---- */
@@ -492,7 +502,12 @@ static void free_batched_buffers(void) {
 
 extern "C" void decoder_cleanup(void)
 {
-    free_decoder_buffers();
+    /*
+     * Keep prefill/decode scratch buffers warm across scheduler steps.
+     * allocate_decoder_buffers() already grows only when capacity is
+     * insufficient; freeing here forces cudaFree/cudaMalloc syncs for every
+     * prefill batch.
+     */
 }
 
 extern "C" void decoder_cleanup_all(void)
@@ -1081,6 +1096,7 @@ void decoder_prefill(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+        ensure_decoder_up_buf();
         linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
@@ -1397,6 +1413,7 @@ void decoder_prefill_paged_batched(
             if (fused_gate_up) {
                 silu_mul_split_packed(d_dec_gate_buf, d_dec_gate_up_packed, total_tokens, ffn_dim);
             } else {
+                ensure_decoder_up_buf();
                 linear_proj(handle, d_dec_gate_buf, scratch.weight0, scratch.aux, layer_out, ws,
                          gate_w, gate_ws, gate_ws2, gate_in, gate_pre, total_tokens, ffn_dim, hidden_dim, true);
                 linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
@@ -1573,6 +1590,7 @@ void decoder_decode_step(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+        ensure_decoder_up_buf();
         linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
@@ -1716,6 +1734,7 @@ void decoder_decode_step_paged(
         snprintf(ws2, sizeof(ws2), "language_model.model.layers.%d.mlp.up_proj.weight_scale_2", layer);
         snprintf(in_s,sizeof(in_s),"language_model.model.layers.%d.mlp.up_proj.input_scale", layer);
         snprintf(pre, sizeof(pre), "language_model.model.layers.%d.mlp.up_proj.pre_quant_scale", layer);
+        ensure_decoder_up_buf();
         linear_proj(handle, d_dec_up_buf, scratch.weight0, scratch.aux, layer_out, ws,
                  w, ws_n, ws2, in_s, pre, seq_len, ffn_dim, hidden_dim, true);
 
