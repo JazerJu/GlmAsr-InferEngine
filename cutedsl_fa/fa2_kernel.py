@@ -548,7 +548,7 @@ def fa2_dec_varlen_fwd(
     mCuSeqlens: cute.Tensor,
     stream: cuda.CUstream,
 ):
-    FlashAttention2VarlenSm80(head_dim=128, is_causal=True, num_warps=4, tile_m=128, tile_n=64)(
+    FlashAttention2VarlenSm80(head_dim=128, is_causal=True, num_warps=4)(
         mQ, mK, mV, mO, softmax_scale, max_seqlen, num_seqs, mCuSeqlens, stream
     )
 
