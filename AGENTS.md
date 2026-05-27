@@ -406,17 +406,24 @@ source /data/fwsr/glm-asr/GLM-ASR/venv/bin/activate
 GLMASR_TMA_TILE_M=64 GLMASR_TMA_TILE_N=80 GLMASR_TMA_NUM_STAGES=2 \
   GLMASR_TMA_USE_TMA_Q=1 python3 fa_tma.py
 
-# Rebuild fa2_bridge.so (must include libtvm_ffi.so with rpath)
+# Rebuild CuteDSL varlen FA2 kernel
+python3 fa2_kernel.py
+
+# Rebuild fa2_bridge.so — CRITICAL: must include libtvm_ffi.so rpath
 DLPACK=$(python3 -c "import tvm_ffi; print(tvm_ffi.__path__[0])")/include
 TVMFFI_DIR=$(python3 -c "import tvm_ffi; print(tvm_ffi.__path__[0])")/lib
 gcc -shared -fPIC -O2 -o fa2_bridge.so \
   fa2_bridge.c override_init.o \
   fa2_enc_varlen_fwd.o fa2_dec_varlen_fwd.o fa2_enc_dense_tma_fwd.o \
   -I/usr/local/cuda-12.8/include -I$DLPACK \
-  -L/usr/local/cuda-12.8/lib64 libpatched3.a $TVMFFI_DIR/libtvm_ffi.so \
+  -L/usr/local/cuda-12.8/lib64 $TVMFFI_DIR/libtvm_ffi.so libpatched3.a \
   -lcuda -lcudart -ldl -lm -lpthread \
   -Wl,-rpath,$TVMFFI_DIR
 ```
+
+**If `fa2_bridge.so` loads but CuteDSL falls back to thin wrapper or vLLM bridge,**
+check that `-Wl,-rpath,$TVMFFI_DIR` is present — missing rpath causes silent
+`libtvm_ffi.so` load failure at runtime.
 
 ## VERIFICATION
 
