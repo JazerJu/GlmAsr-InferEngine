@@ -16,6 +16,7 @@
 typedef struct {
     char *path;
     int   seq_id;
+    int   n_generated;
 } AudioRequest;
 
 static char *dup_cstr(const char *src);
@@ -77,7 +78,8 @@ static int process_audio_paths_continuously(Engine *eng,
                                             const char **audio_paths,
                                             int num_audio_paths,
                                             AudioRequest *requests,
-                                            char **texts_by_request) {
+                                            char **texts_by_request,
+                                            int *tokens_by_request) {
     int next_request = 0;
     int active_requests = 0;
     int completed_requests = 0;
@@ -85,6 +87,10 @@ static int process_audio_paths_continuously(Engine *eng,
     for (int i = 0; i < num_audio_paths; i++) {
         requests[i].path = (char *)audio_paths[i];
         requests[i].seq_id = -1;
+        requests[i].n_generated = 0;
+        if (tokens_by_request) {
+            tokens_by_request[i] = 0;
+        }
     }
 
     while (completed_requests < num_audio_paths) {
@@ -101,6 +107,9 @@ static int process_audio_paths_continuously(Engine *eng,
                     fprintf(stderr, "ERROR: Failed to allocate error text\n");
                     return -1;
                 }
+                if (tokens_by_request) {
+                    tokens_by_request[next_request] = 0;
+                }
                 completed_requests++;
                 next_request++;
                 continue;
@@ -115,6 +124,9 @@ static int process_audio_paths_continuously(Engine *eng,
                     if (set_request_text(texts_by_request, next_request, "[ERROR]") != 0) {
                         fprintf(stderr, "ERROR: Failed to allocate error text\n");
                         return -1;
+                    }
+                    if (tokens_by_request) {
+                        tokens_by_request[next_request] = 0;
                     }
                     completed_requests++;
                     next_request++;
@@ -146,6 +158,10 @@ static int process_audio_paths_continuously(Engine *eng,
 
                 if (request_index >= 0) {
                     requests[request_index].seq_id = -1;
+                    requests[request_index].n_generated = results[i].n_generated;
+                    if (tokens_by_request) {
+                        tokens_by_request[request_index] = results[i].n_generated;
+                    }
                     free(texts_by_request[request_index]);
                     texts_by_request[request_index] = results[i].text;
                     active_requests--;
@@ -163,6 +179,9 @@ static int process_audio_paths_continuously(Engine *eng,
             if (set_request_text(texts_by_request, i, "[ERROR]") != 0) {
                 fprintf(stderr, "ERROR: Failed to allocate fallback error text\n");
                 return -1;
+            }
+            if (tokens_by_request) {
+                tokens_by_request[i] = 0;
             }
         }
     }
@@ -316,11 +335,13 @@ static int run_oneshot(int argc, char *argv[]) {
         double infer_ms;
         AudioRequest *requests = calloc((size_t)num_audio_paths, sizeof(AudioRequest));
         char **texts_by_request = calloc((size_t)num_audio_paths, sizeof(char *));
+        int *tokens_by_request = calloc((size_t)num_audio_paths, sizeof(int));
 
-        if (!requests || !texts_by_request) {
+        if (!requests || !texts_by_request || !tokens_by_request) {
             fprintf(stderr, "ERROR: Failed to allocate multi-audio request state\n");
             free(requests);
             free(texts_by_request);
+            free(tokens_by_request);
             engine_free(eng);
             free(eng);
             free(audio_paths);
@@ -329,10 +350,11 @@ static int run_oneshot(int argc, char *argv[]) {
 
         gettimeofday(&t_start, NULL);
 
-        if (process_audio_paths_continuously(eng, audio_paths, num_audio_paths, requests, texts_by_request) != 0) {
+        if (process_audio_paths_continuously(eng, audio_paths, num_audio_paths, requests, texts_by_request, tokens_by_request) != 0) {
             free_text_array(texts_by_request, num_audio_paths);
             free(requests);
             free(texts_by_request);
+            free(tokens_by_request);
             engine_free(eng);
             free(eng);
             free(audio_paths);
@@ -347,6 +369,16 @@ static int run_oneshot(int argc, char *argv[]) {
                    (t_end.tv_usec - t_start.tv_usec) / 1000.0;
         fprintf(stderr, "INFER_TIME: %.1f ms (%d samples, %.2f ms/sample)\n",
                 infer_ms, num_audio_paths, infer_ms / num_audio_paths);
+        {
+            int total_generated = 0;
+            for (int i = 0; i < num_audio_paths; i++) {
+                total_generated += tokens_by_request[i];
+            }
+            fprintf(stderr, "OUTPUT_TOKENS: %d (%.2f tok/s, %.2f tok/sample)\n",
+                    total_generated,
+                    infer_ms > 0.0 ? (double)total_generated * 1000.0 / infer_ms : 0.0,
+                    num_audio_paths > 0 ? (double)total_generated / (double)num_audio_paths : 0.0);
+        }
 
         for (int i = 0; i < num_audio_paths; i++) {
             const char *text = texts_by_request[i] ? texts_by_request[i] : "[ERROR]";
@@ -356,6 +388,7 @@ static int run_oneshot(int argc, char *argv[]) {
         free_text_array(texts_by_request, num_audio_paths);
         free(requests);
         free(texts_by_request);
+        free(tokens_by_request);
     }
 
     engine_free(eng);
@@ -501,10 +534,13 @@ static int run_daemon(void) {
                 struct timeval t_start, t_end;
                 double infer_ms;
                 char **texts_by_request = calloc((size_t)batch_count, sizeof(char *));
+                int *tokens_by_request = calloc((size_t)batch_count, sizeof(int));
                 const char **input_paths = (const char **)paths;
 
-                if (!texts_by_request) {
+                if (!texts_by_request || !tokens_by_request) {
                     fprintf(stderr, "ERROR: alloc failed\n");
+                    free(texts_by_request);
+                    free(tokens_by_request);
                     printf("READY\n");
                     batch_count = 0;
                     goto next_cmd;
@@ -512,9 +548,10 @@ static int run_daemon(void) {
 
                 gettimeofday(&t_start, NULL);
 
-                if (process_audio_paths_continuously(eng, input_paths, batch_count, requests, texts_by_request) != 0) {
+                if (process_audio_paths_continuously(eng, input_paths, batch_count, requests, texts_by_request, tokens_by_request) != 0) {
                     free_text_array(texts_by_request, batch_count);
                     free(texts_by_request);
+                    free(tokens_by_request);
                     printf("READY\n");
                     batch_count = 0;
                     goto next_cmd;
@@ -535,10 +572,21 @@ static int run_daemon(void) {
 
                 printf("INFER_TIME: %.1f ms (%d samples, %.2f ms/sample)\n",
                        infer_ms, batch_count, infer_ms / batch_count);
+                {
+                    int total_generated = 0;
+                    for (int i = 0; i < batch_count; i++) {
+                        total_generated += tokens_by_request[i];
+                    }
+                    printf("OUTPUT_TOKENS: %d (%.2f tok/s, %.2f tok/sample)\n",
+                           total_generated,
+                           infer_ms > 0.0 ? (double)total_generated * 1000.0 / infer_ms : 0.0,
+                           batch_count > 0 ? (double)total_generated / (double)batch_count : 0.0);
+                }
                 printf("READY\n");
 
                 free_text_array(texts_by_request, batch_count);
                 free(texts_by_request);
+                free(tokens_by_request);
             }
 
             free_path_array(paths, stored_paths);

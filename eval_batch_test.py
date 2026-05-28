@@ -120,7 +120,7 @@ class EngineDaemon:
 
     def run_batch(
         self, bin_files: list[str], timeout: int = 600
-    ) -> tuple[list[str], str, float]:
+    ) -> tuple[list[str], str, float, int]:
         self._send(f"BATCH {len(bin_files)}")
         for bf in bin_files:
             self._send(bf)
@@ -130,6 +130,7 @@ class EngineDaemon:
 
         infer_ms = 0.0
         infer_line = ""
+        output_tokens = 0
         output_lines = []
         for line in all_lines:
             if line.startswith("INFER_TIME:"):
@@ -137,10 +138,14 @@ class EngineDaemon:
                 m = re.match(r"INFER_TIME:\s+([\d.]+)\s+ms", line)
                 if m:
                     infer_ms = float(m.group(1))
+            elif line.startswith("OUTPUT_TOKENS:"):
+                m = re.match(r"OUTPUT_TOKENS:\s+(\d+)", line)
+                if m:
+                    output_tokens = int(m.group(1))
             else:
                 output_lines.append(line)
 
-        return output_lines, infer_line, infer_ms
+        return output_lines, infer_line, infer_ms, output_tokens
 
     def close(self):
         try:
@@ -236,6 +241,7 @@ def main():
     all_results = []
     total_infer_ms = 0.0
     total_infer_samples = 0
+    total_output_tokens = 0
 
     for batch_start in range(0, len(samples), effective_batch_size):
         batch_end = min(batch_start + effective_batch_size, len(samples))
@@ -250,11 +256,12 @@ def main():
         else:
             print(f"RUN: samples {batch_start}-{batch_end - 1} ({len(batch)} files)")
 
-        output_lines, infer_line, infer_ms = daemon.run_batch(bin_files)
+        output_lines, infer_line, infer_ms, output_tokens = daemon.run_batch(bin_files)
 
         if infer_ms > 0:
             total_infer_ms += infer_ms
             total_infer_samples += len(batch)
+            total_output_tokens += output_tokens
             print(f"  {infer_line}")
 
         parsed = parse_engine_output(output_lines, bin_files)
@@ -295,6 +302,11 @@ def main():
             f"INFER TIME: {total_infer_ms / 1000:.1f}s ({total_infer_samples} samples)"
         )
         print(f"AVG: {avg_ms:.1f} ms/sample | RTFx: {rtfx:.1f}x")
+        tok_s = total_output_tokens / (total_infer_ms / 1000.0) if total_infer_ms > 0 else 0
+        tok_sample = total_output_tokens / total_infer_samples if total_infer_samples > 0 else 0
+        print(
+            f"OUTPUT TOKENS: {total_output_tokens} | TOK/s: {tok_s:.1f} | TOK/sample: {tok_sample:.2f}"
+        )
     print(f"{'=' * 60}")
 
     if not args.keep_tmp:

@@ -12,6 +12,7 @@
 typedef struct {
     int   seq_id;
     char *text;
+    int   n_generated;
 } EngineResult;
 
 typedef struct {

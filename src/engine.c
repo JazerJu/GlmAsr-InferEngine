@@ -600,7 +600,7 @@ static void engine_release_slot(Engine *eng, int slot_idx) {
     eng->free_slots[eng->free_slot_count++] = slot_idx;
 }
 
-static void engine_queue_result(Engine *eng, int seq_id, char *text) {
+static void engine_queue_result(Engine *eng, int seq_id, char *text, int n_generated) {
     if (eng == NULL || eng->pending_results == NULL || text == NULL ||
         eng->pending_result_count >= eng->max_seqs) {
         free(text);
@@ -609,6 +609,7 @@ static void engine_queue_result(Engine *eng, int seq_id, char *text) {
 
     eng->pending_results[eng->pending_result_count].seq_id = seq_id;
     eng->pending_results[eng->pending_result_count].text = text;
+    eng->pending_results[eng->pending_result_count].n_generated = n_generated;
     eng->pending_result_count++;
 }
 
@@ -624,6 +625,7 @@ static void engine_drain_results(Engine *eng, EngineResult *results, int *n_resu
         results[copied] = eng->pending_results[0];
         eng->pending_results[0].seq_id = 0;
         eng->pending_results[0].text = NULL;
+        eng->pending_results[0].n_generated = 0;
         copied++;
         eng->pending_result_count--;
         if (eng->pending_result_count > 0) {
@@ -632,6 +634,7 @@ static void engine_drain_results(Engine *eng, EngineResult *results, int *n_resu
         }
         eng->pending_results[eng->pending_result_count].seq_id = 0;
         eng->pending_results[eng->pending_result_count].text = NULL;
+        eng->pending_results[eng->pending_result_count].n_generated = 0;
     }
 
     *n_results = copied;
@@ -1608,7 +1611,7 @@ static void finish_sequence(Engine *eng,
     seq->status = SEQ_FINISHED;
     scheduler_release(&eng->scheduler, seq);
     eng->sequences_done++;
-    engine_queue_result(eng, seq->seq_id, queued_text);
+    engine_queue_result(eng, seq->seq_id, queued_text, seq->n_generated);
     engine_profile_note_scheduler(eng);
     engine_profile_note_pool(eng);
 }

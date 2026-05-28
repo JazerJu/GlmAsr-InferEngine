@@ -69,6 +69,7 @@ static int init_enc(void){if(g_eo)return 1;g_el=NULL;__cute_internal_fa2_enc_var
 static int init_dec(void){if(g_do)return 1;g_dl=NULL;__cute_internal_fa2_dec_varlen_fwd_cuda_init(&g_dl);if(!g_dl)return 0;__cute_internal_fa2_dec_varlen_fwd_cuda_load(&g_dl);__cute_internal_fa2_dec_varlen_fwd_cuda_load_to_device(&g_dl,0);g_do=1;return 1;}
 static int init_tma(void){if(g_to)return 1;g_tl=NULL;__cute_internal_fa2_enc_dense_tma_fwd_cuda_init(&g_tl);if(!g_tl)return 0;__cute_internal_fa2_enc_dense_tma_fwd_cuda_load(&g_tl);__cute_internal_fa2_enc_dense_tma_fwd_cuda_load_to_device(&g_tl,0);g_to=1;return 1;}
 static int use_tvm_ffi(void){const char *e=getenv("GLMASR_CUTEDSL_FA2_TVM_FFI");return e&&e[0]&&e[0]!='0';}
+static int use_dec_tvm_ffi(void){const char *e=getenv("GLMASR_CUTEDSL_DEC_TVM_FFI");return e&&e[0]&&e[0]!='0';}
 
 int flash_fwd_vllm_available(void){return init_enc();}
 int flash_fwd_vllm_gqa_available(void){return init_dec();}
@@ -95,7 +96,7 @@ int flash_fwd_vllm_launch_varlen(void *q,void *k,void *v,void *o,int tl,int ml,i
 int flash_fwd_vllm_gqa_launch(void *q,void *k,void *v,void *o,int tl,int ml,int qh,int kvh,int hd,int qs,int ks,int vs,int ns,int *cu,int ca,void *st){
     if(!init_dec()||hd!=128)return-1;(void)ca;(void)st;(void)ml;
     double ss=1.0/sqrt(128.0);
-    if(!use_tvm_ffi()){
+    if(!use_dec_tvm_ffi()){
         return __cute_internal_fa2_dec_varlen_fwd_cutlass_fa2_dec_varlen_fwd_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641_Tensorgmemoi64i641____Tensorgmemo1_CUstream0x0(
             q,tl,qh,hd,qs,hd,k,tl,kvh,hd,ks,hd,v,tl,kvh,hd,vs,hd,o,tl,qh,hd,qh*hd,hd,(float)ss,ml,ns,cu,ns+1,(cudaStream_t)st);
     }

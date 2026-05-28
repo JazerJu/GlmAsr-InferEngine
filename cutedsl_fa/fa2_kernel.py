@@ -12,6 +12,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import from_dlpack
+from quack import layout_utils
 
 
 TILE_N = 128
@@ -458,34 +459,35 @@ class FlashAttention2VarlenSm80:
             cute.gemm(params.tiled_mma, params.acc_O, tOrS[None, None, k], params.tOrVt[None, None, k], params.acc_O)
 
     @cute.jit
-    def softmax_rescale_O(self, params: SimpleNamespace, acc_S: cute.Tensor, is_first_n_block: cutlass.Constexpr, in_mask_steps: cutlass.Constexpr):
+    def apply_score_mask(self, params: SimpleNamespace, acc_S: cute.Tensor):
         acc_S_mn = self._make_acc_tensor_mn_view(acc_S)
+        cS = cute.make_identity_tensor((self.tile_m, self.tile_n))
+        tScS_mn = layout_utils.reshape_acc_to_mn(params.thr_mma.partition_C(cS))
+        t0ScS_mn = layout_utils.reshape_acc_to_mn(params.thr_mma.get_slice(0).partition_C(cS))
+        thr_col_offset = tScS_mn[0][1]
+        seqlen_col_limit = params.seqlen_q - params.n_block * self.tile_n - thr_col_offset
+
+        if cutlass.const_expr(self.is_causal):
+            causal_row_offset = 1 - params.n_block * self.tile_n - thr_col_offset
+            for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
+                row_idx = tScS_mn[r, 0][0] + params.m_block * self.tile_m
+                col_limit_right = cutlass.min(row_idx + causal_row_offset, seqlen_col_limit)
+                for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
+                    acc_S_mn[r, c] = (
+                        -Float32.inf
+                        if t0ScS_mn[0, c][1] >= col_limit_right
+                        else acc_S_mn[r, c]
+                    )
+        else:
+            for c in cutlass.range(cute.size(tScS_mn.shape[1]), unroll_full=True):
+                oob = t0ScS_mn[0, c][1] >= seqlen_col_limit
+                for r in cutlass.range(cute.size(tScS_mn.shape[0]), unroll_full=True):
+                    acc_S_mn[r, c] = -Float32.inf if oob else acc_S_mn[r, c]
+
+    @cute.jit
+    def softmax_rescale_O(self, params: SimpleNamespace, acc_S: cute.Tensor, is_first_n_block: cutlass.Constexpr, in_mask_steps: cutlass.Constexpr):
         if in_mask_steps:
-            nrow = cute.size(acc_S_mn.shape[0])
-            ncol = cute.size(acc_S_mn.shape[1])
-            # MMA accumulator layout may be nested (e.g. (warps, rows_per_warp)).
-            # Flat index r/c maps to wrong element in nested layout,
-            # causing causal mask to corrupt non-causal positions.
-            m_nested = isinstance(acc_S_mn.shape[0], tuple)
-            n_nested = isinstance(acc_S_mn.shape[1], tuple)
-            m_inner = acc_S_mn.shape[0][-1] if m_nested else 1
-            n_inner = acc_S_mn.shape[1][-1] if n_nested else 1
-            for r in cutlass.range_constexpr(nrow):
-                q_row = params.m_block * self.tile_m + r
-                for c in cutlass.range_constexpr(ncol):
-                    kv_col = params.n_block * self.tile_n + c
-                    is_inf = kv_col >= params.seqlen_q
-                    if cutlass.const_expr(self.is_causal):
-                        is_inf = is_inf or (kv_col > q_row)
-                    if is_inf:
-                        if cutlass.const_expr(m_nested and n_nested):
-                            acc_S_mn[(r // m_inner, r % m_inner), (c // n_inner, c % n_inner)] = -Float32.inf
-                        elif cutlass.const_expr(m_nested):
-                            acc_S_mn[(r // m_inner, r % m_inner), c] = -Float32.inf
-                        elif cutlass.const_expr(n_nested):
-                            acc_S_mn[r, (c // n_inner, c % n_inner)] = -Float32.inf
-                        else:
-                            acc_S_mn[r, c] = -Float32.inf
+            self.apply_score_mask(params, acc_S)
         acc_S_mn = self._make_acc_tensor_mn_view(acc_S)
         acc_O_mn = self._make_acc_tensor_mn_view(params.acc_O)
         row_max_prev = None
@@ -548,7 +550,7 @@ def fa2_dec_varlen_fwd(
     mCuSeqlens: cute.Tensor,
     stream: cuda.CUstream,
 ):
-    FlashAttention2VarlenSm80(head_dim=128, is_causal=True, num_warps=4)(
+    FlashAttention2VarlenSm80(head_dim=128, is_causal=True, num_warps=4, tile_n=96)(
         mQ, mK, mV, mO, softmax_scale, max_seqlen, num_seqs, mCuSeqlens, stream
     )
 

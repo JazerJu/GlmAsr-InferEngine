@@ -71,7 +71,7 @@ class EngineDaemon:
 
     def run_batch(
         self, bin_files: list[str], timeout: int = 600
-    ) -> tuple[list[str], str, float]:
+    ) -> tuple[list[str], str, float, int]:
         self._send(f"BATCH {len(bin_files)}")
         for bf in bin_files:
             self._send(bf)
@@ -81,6 +81,7 @@ class EngineDaemon:
 
         infer_ms = 0.0
         infer_line = ""
+        output_tokens = 0
         output_lines = []
         for line in all_lines:
             if line.startswith("INFER_TIME:"):
@@ -88,10 +89,14 @@ class EngineDaemon:
                 m = re.match(r"INFER_TIME:\s+([\d.]+)\s+ms", line)
                 if m:
                     infer_ms = float(m.group(1))
+            elif line.startswith("OUTPUT_TOKENS:"):
+                m = re.match(r"OUTPUT_TOKENS:\s+(\d+)", line)
+                if m:
+                    output_tokens = int(m.group(1))
             else:
                 output_lines.append(line)
 
-        return output_lines, infer_line, infer_ms
+        return output_lines, infer_line, infer_ms, output_tokens
 
     def close(self):
         try:
@@ -124,7 +129,7 @@ def main():
     print("Engine loaded.\n")
 
     print(f"RUN: {n} samples in single batch")
-    output_lines, infer_line, infer_ms = daemon.run_batch(pcm_files)
+    output_lines, infer_line, infer_ms, output_tokens = daemon.run_batch(pcm_files)
 
     daemon.close()
 
@@ -140,9 +145,12 @@ def main():
 
     total_audio_s = n * PAD_SECS
     rtfx = total_audio_s / (infer_ms / 1000.0) if infer_ms > 0 else 0
+    tok_s = output_tokens / (infer_ms / 1000.0) if infer_ms > 0 else 0
+    tok_sample = output_tokens / n if n > 0 else 0
     print(f"\n{'=' * 60}")
     print(f"INFER TIME: {infer_ms/1000:.1f}s ({n} samples)")
     print(f"AVG: {infer_ms/n:.1f} ms/sample | RTFx: {rtfx:.1f}x")
+    print(f"OUTPUT TOKENS: {output_tokens} | TOK/s: {tok_s:.1f} | TOK/sample: {tok_sample:.2f}")
     print(f"ok={ok}/{n}")
     print(f"{'=' * 60}")
 
