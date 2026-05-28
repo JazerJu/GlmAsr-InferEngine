@@ -284,6 +284,13 @@ ScheduleResult *scheduler_schedule(Scheduler *sch) {
         prefill_count++;
     }
 
+    /* Keep prefill and decode in separate scheduler steps. Mixing them reuses
+     * shared decoder workspaces in ways that can perturb prefill sampling for
+     * tail requests in long daemon RUNs. */
+    if (prefill_count > 0) {
+        return &result;
+    }
+
     /* Phase 2: Fill remaining slots with decode sequences */
     int remaining_slots = sch->max_seqs - result.num_seqs;
     int decode_count = 0;
