@@ -49,25 +49,6 @@ static int ensure_cu_seqlens(int seqlen) {
     return 0;
 }
 
-static void try_override_decoder_gqa_with_thin(void) {
-    void *th = dlopen("build/libthin_fa2_wrapper.so", RTLD_LAZY | RTLD_LOCAL);
-    if (!th) return;
-
-    thin_gqa_avail_fn thin_gqa_avail =
-        (thin_gqa_avail_fn)dlsym(th, "thin_fa2_gqa_available");
-    thin_gqa_launch_fn thin_gqa_launch =
-        (thin_gqa_launch_fn)dlsym(th, "thin_fa2_gqa_launch");
-
-    if (thin_gqa_avail && thin_gqa_launch && thin_gqa_avail()) {
-        g_thin_gqa_avail = thin_gqa_avail;
-        g_thin_gqa_launch = thin_gqa_launch;
-        fprintf(stderr, "FA2 decoder thin: loaded (overrides CuteDSL GQA)\n");
-        return;
-    }
-
-    dlclose(th);
-}
-
 static void fa2_init(void) {
     if (g_init_done) return;
     g_init_done = 1;
@@ -85,14 +66,6 @@ static void fa2_init(void) {
             g_thin_dense_tma_avail = (thin_dense_tma_avail_fn)dlsym(cutedsl, "flash_fwd_vllm_dense_tma_available");
             g_thin_dense_tma_launch = (thin_dense_tma_launch_fn)dlsym(cutedsl, "flash_fwd_vllm_launch_dense_tma");
             fprintf(stderr, "FA2 CuteDSL: loaded direct-link kernel\n");
-            if (!getenv("GLMASR_DECODER_CUTEDSL_FA")) {
-                g_thin_gqa_avail = NULL;
-                g_thin_gqa_launch = NULL;
-            }
-            try_override_decoder_gqa_with_thin();
-            if (!g_thin_gqa_launch) {
-                fprintf(stderr, "FA2 decoder: disabled (CuteDSL GQA not used by default)\n");
-            }
             return;
         }
         fprintf(stderr, "FA2 CuteDSL: not available, trying vLLM...\n");
