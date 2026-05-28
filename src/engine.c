@@ -18,6 +18,10 @@
 #define ENGINE_MAX_SCHED_SEQS 256
 #define ENGINE_MAX_BATCHED_TOKENS 10000
 
+static int prompt_fixed_token_count(void);
+static int feature_frames_from_samples(int num_samples);
+static int audio_tokens_from_feature_frames(int frames);
+
 static int engine_profile_enabled_from_env(void) {
     static int cached = -1;
 
@@ -433,9 +437,9 @@ static void engine_alloc_workspace(Engine *eng) {
     int max_frames = cfg->max_audio_frames;
     int max_samples = max_frames * 160 + 400;
     int max_conv2 = (max_frames + 2 - 3) / 2 + 1;
-    int max_concat = max_frames / 4;
-    int max_audio_tokens = max_concat;
-    int max_total_seq = 19 + max_audio_tokens + cfg->max_new_tokens;
+    int max_concat = max_conv2 / 4;
+    int max_audio_tokens = audio_tokens_from_feature_frames(max_frames);
+    int max_total_seq = prompt_fixed_token_count() + max_audio_tokens + cfg->max_new_tokens;
     int max_batched_tokens = engine_max_batched_tokens();
     cudaError_t err;
 
@@ -529,6 +533,44 @@ static const int k_transcribe_prompt_tokens[] = {
     8705, 455, 1700, 8091, 283, 16926, 1636, 261, 8237, 7099, 63
 };
 
+static int prompt_fixed_token_count(void) {
+    int prompt_len = (int)(sizeof(k_transcribe_prompt_tokens) / sizeof(k_transcribe_prompt_tokens[0]));
+    return 8 + prompt_len;
+}
+
+static int feature_frames_from_samples(int num_samples) {
+    if (num_samples <= 0) {
+        return 1;
+    }
+    return (num_samples + 159) / 160;
+}
+
+static int conv2_rows_from_feature_frames(int frames) {
+    if (frames <= 0) {
+        return 1;
+    }
+    return (frames + 1) / 2;
+}
+
+static int audio_tokens_from_feature_frames(int frames) {
+    return conv2_rows_from_feature_frames(frames) / 4;
+}
+
+static int padded_feature_frames_for_merge(int frames, int max_frames) {
+    int padded = frames;
+
+    if (padded < 1) {
+        padded = 1;
+    }
+    if (padded > max_frames) {
+        padded = max_frames;
+    }
+    while (padded < max_frames && (conv2_rows_from_feature_frames(padded) % 4) != 0) {
+        padded++;
+    }
+    return padded;
+}
+
 static int is_eos(int token, const ModelConfig *cfg) {
     for (int i = 0; i < 4; i++) {
         if (cfg->eos_ids[i] < 0) break;
@@ -542,7 +584,7 @@ static int build_prompt_input_ids(const ModelConfig *cfg,
                                   int **out_input_ids,
                                   int *out_total_seq) {
     int prompt_len = (int)(sizeof(k_transcribe_prompt_tokens) / sizeof(k_transcribe_prompt_tokens[0]));
-    int total_seq = 19 + actual_audio_tokens;
+    int total_seq = prompt_fixed_token_count() + actual_audio_tokens;
     int *h_input_ids = malloc((size_t)total_seq * sizeof(int));
     int pos = 0;
 
@@ -578,9 +620,9 @@ static int estimate_audio_tokens_from_samples(int num_samples) {
         return 1;
     }
 
-    frames = (num_samples + 159) / 160;
-    conv2 = (frames + 1) / 2;
-    return (conv2 + 3) / 4;
+    frames = feature_frames_from_samples(num_samples);
+    conv2 = conv2_rows_from_feature_frames(frames);
+    return conv2 / 4;
 }
 
 static int engine_acquire_slot(Engine *eng) {
@@ -676,8 +718,8 @@ static void prepare_single_request_kv_pool(Model *m) {
     }
 
     block_size = m->kv_pool->block_size > 0 ? m->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
-    max_audio_tokens = (((m->cfg.max_audio_frames + 1) / 2) + 3) / 4;
-    max_total_tokens = 19 + max_audio_tokens + m->cfg.max_new_tokens;
+    max_audio_tokens = audio_tokens_from_feature_frames(m->cfg.max_audio_frames);
+    max_total_tokens = prompt_fixed_token_count() + max_audio_tokens + m->cfg.max_new_tokens;
     needed_blocks = (max_total_tokens + block_size - 1) / block_size;
 
     if (needed_blocks < 4) {
@@ -711,8 +753,8 @@ static int prepare_scheduler_kv_pool(Model *m, int max_seqs) {
     }
 
     block_size = m->kv_pool->block_size > 0 ? m->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
-    max_audio_tokens = (((m->cfg.max_audio_frames + 1) / 2) + 3) / 4;
-    max_total_tokens = 19 + max_audio_tokens + m->cfg.max_new_tokens;
+    max_audio_tokens = audio_tokens_from_feature_frames(m->cfg.max_audio_frames);
+    max_total_tokens = prompt_fixed_token_count() + max_audio_tokens + m->cfg.max_new_tokens;
     needed_blocks_per_seq = (max_total_tokens + block_size - 1) / block_size;
     if (needed_blocks_per_seq < 1) {
         needed_blocks_per_seq = 1;
@@ -757,19 +799,34 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
     int n_concat;
     int actual_audio_tokens;
     int pcm_samples;
+    int feature_frames;
+    int padded_feature_frames;
+    int padded_pcm_samples;
     int max_pcm_samples;
     cudaError_t err;
 
-    max_pcm_samples = cfg->max_audio_frames * 160 + 400;
+    max_pcm_samples = cfg->max_audio_frames * 160;
     pcm_samples = num_samples;
     if (pcm_samples > max_pcm_samples) {
         pcm_samples = max_pcm_samples;
     }
 
+    feature_frames = feature_frames_from_samples(pcm_samples);
+    if (feature_frames > cfg->max_audio_frames) {
+        feature_frames = cfg->max_audio_frames;
+    }
+    padded_feature_frames = padded_feature_frames_for_merge(feature_frames, cfg->max_audio_frames);
+    padded_pcm_samples = padded_feature_frames * 160;
+
     err = cudaMemcpy(eng->ws_d_pcm, pcm, (size_t)pcm_samples * sizeof(float), cudaMemcpyHostToDevice);
     CHECK(err == cudaSuccess, "cudaMemcpy ws_d_pcm failed: %s", cudaGetErrorString(err));
+    if (padded_pcm_samples > pcm_samples) {
+        err = cudaMemset(eng->ws_d_pcm + pcm_samples, 0,
+                         (size_t)(padded_pcm_samples - pcm_samples) * sizeof(float));
+        CHECK(err == cudaSuccess, "cudaMemset ws_d_pcm tail failed: %s", cudaGetErrorString(err));
+    }
 
-    mel_spectrogram(eng->ws_d_pcm, pcm_samples,
+    mel_spectrogram(eng->ws_d_pcm, padded_pcm_samples,
                     (const float *)eng->mel_filters.data,
                     (void*)eng->ws_d_mel, &n_frames);
 
@@ -814,8 +871,10 @@ static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int 
                 (const bf16_t *)w2->data, (const bf16_t *)b2->data,
                 n_concat, cfg->dec_hidden, cfg->proj_mid);
 
-    /* No padding — all computed frames are real audio */
-    actual_audio_tokens = n_concat;
+    actual_audio_tokens = audio_tokens_from_feature_frames(feature_frames);
+    if (actual_audio_tokens > n_concat) {
+        actual_audio_tokens = n_concat;
+    }
 
     *out_n_audio_tokens = actual_audio_tokens;
     return proj2;
@@ -825,7 +884,8 @@ static int audio_frontend_to_encoder_rows_into(Engine *eng,
                                                const float *pcm,
                                                int num_samples,
                                                bf16_t *dst_rows,
-                                               int *out_enc_seq_len) {
+                                               int *out_enc_seq_len,
+                                               int *out_audio_tokens) {
     Model *m = eng->model;
     ModelConfig *cfg = &m->cfg;
     WeightStore *ws = &m->ws;
@@ -834,19 +894,34 @@ static int audio_frontend_to_encoder_rows_into(Engine *eng,
     int conv2_out_len;
     int enc_seq_len;
     int pcm_samples;
+    int feature_frames;
+    int padded_feature_frames;
+    int padded_pcm_samples;
     int max_pcm_samples;
     cudaError_t err;
 
-    max_pcm_samples = cfg->max_audio_frames * 160 + 400;
+    max_pcm_samples = cfg->max_audio_frames * 160;
     pcm_samples = num_samples;
     if (pcm_samples > max_pcm_samples) {
         pcm_samples = max_pcm_samples;
     }
 
+    feature_frames = feature_frames_from_samples(pcm_samples);
+    if (feature_frames > cfg->max_audio_frames) {
+        feature_frames = cfg->max_audio_frames;
+    }
+    padded_feature_frames = padded_feature_frames_for_merge(feature_frames, cfg->max_audio_frames);
+    padded_pcm_samples = padded_feature_frames * 160;
+
     err = cudaMemcpy(eng->ws_d_pcm, pcm, (size_t)pcm_samples * sizeof(float), cudaMemcpyHostToDevice);
     CHECK(err == cudaSuccess, "cudaMemcpy ws_d_pcm failed: %s", cudaGetErrorString(err));
+    if (padded_pcm_samples > pcm_samples) {
+        err = cudaMemset(eng->ws_d_pcm + pcm_samples, 0,
+                         (size_t)(padded_pcm_samples - pcm_samples) * sizeof(float));
+        CHECK(err == cudaSuccess, "cudaMemset ws_d_pcm tail failed: %s", cudaGetErrorString(err));
+    }
 
-    mel_spectrogram(eng->ws_d_pcm, pcm_samples,
+    mel_spectrogram(eng->ws_d_pcm, padded_pcm_samples,
                     (const float *)eng->mel_filters.data,
                     (void*)eng->ws_d_mel, &n_frames);
 
@@ -877,6 +952,10 @@ static int audio_frontend_to_encoder_rows_into(Engine *eng,
     }
 
     *out_enc_seq_len = enc_seq_len;
+    *out_audio_tokens = audio_tokens_from_feature_frames(feature_frames);
+    if (*out_audio_tokens > enc_seq_len / 4) {
+        *out_audio_tokens = enc_seq_len / 4;
+    }
     return 0;
 }
 
@@ -1098,6 +1177,7 @@ static int prefill_batch(Engine *eng,
     BlockTable *batch_bts = eng->h_decode_batch_bts;
     Sequence **prefill_seqs = NULL;
     int *audio_tokens = NULL;
+    int *audio_compute_tokens = NULL;
     int *audio_offsets = NULL;
     int *enc_seq_lens = NULL;
     int *enc_seq_offsets = NULL;
@@ -1127,6 +1207,8 @@ static int prefill_batch(Engine *eng,
     CHECK(prefill_seqs != NULL, "Failed to allocate prefill sequence scratch");
     audio_tokens = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_tokens));
     CHECK(audio_tokens != NULL, "Failed to allocate batched audio token scratch");
+    audio_compute_tokens = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_compute_tokens));
+    CHECK(audio_compute_tokens != NULL, "Failed to allocate batched audio compute token scratch");
     audio_offsets = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_offsets));
     CHECK(audio_offsets != NULL, "Failed to allocate batched audio offset scratch");
     enc_seq_lens = (int *) calloc((size_t) sr->num_seqs, sizeof(*enc_seq_lens));
@@ -1144,7 +1226,7 @@ static int prefill_batch(Engine *eng,
         }
 
         prefill_seqs[num_prefill] = seq;
-        max_total_audio_tokens += seq->estimated_audio_tokens;
+        max_total_audio_tokens += seq->estimated_audio_tokens + 1;
         max_total_encoder_tokens += seq->estimated_audio_tokens * 4 + 4;
         num_prefill++;
     }
@@ -1179,18 +1261,22 @@ static int prefill_batch(Engine *eng,
                                                   d_batch_enc != NULL
                                                       ? d_batch_enc + (size_t) total_encoder_tokens * cfg->enc_hidden
                                                       : NULL,
-                                                  &enc_seq_len) == 0,
+                                                  &enc_seq_len,
+                                                  &audio_tokens[i]) == 0,
               "audio_frontend_to_encoder_rows_into failed for seq %d", seq->seq_id);
         enc_seq_lens[i] = enc_seq_len;
-        audio_tokens[i] = enc_seq_len / 4;
+        audio_compute_tokens[i] = enc_seq_len / 4;
+        if (audio_tokens[i] > audio_compute_tokens[i]) {
+            audio_tokens[i] = audio_compute_tokens[i];
+        }
         total_encoder_tokens += enc_seq_len;
-        total_audio_tokens += audio_tokens[i];
+        total_audio_tokens += audio_compute_tokens[i];
     }
     if (total_encoder_tokens > 0) {
         encoder_forward_packed(handle, ws, d_batch_enc, total_encoder_tokens,
                                num_prefill, enc_seq_lens, enc_seq_offsets, cfg);
         for (int i = 0; i < num_prefill; i++) {
-            if (audio_tokens[i] <= 0) {
+            if (audio_compute_tokens[i] <= 0) {
                 continue;
             }
             concat_4frames(d_batch_concat + (size_t) audio_offsets[i] * cfg->enc_hidden * 4,
@@ -1207,6 +1293,7 @@ static int prefill_batch(Engine *eng,
         free(enc_seq_offsets);
         free(enc_seq_lens);
         free(audio_offsets);
+        free(audio_compute_tokens);
         free(audio_tokens);
         free(prefill_seqs);
         return 0;
@@ -1385,6 +1472,7 @@ static int prefill_batch(Engine *eng,
     free(enc_seq_offsets);
     free(enc_seq_lens);
     free(audio_offsets);
+    free(audio_compute_tokens);
     free(audio_tokens);
     free(prefill_seqs);
     return num_prefill;
@@ -1848,7 +1936,7 @@ int engine_submit(Engine *eng, const float *pcm, int num_samples) {
     if (estimated_audio_tokens > ((cfg->max_audio_frames + 1) / 2 + 3) / 4) {
         estimated_audio_tokens = ((cfg->max_audio_frames + 1) / 2 + 3) / 4;
     }
-    estimated_prompt_tokens = 19 + estimated_audio_tokens;
+    estimated_prompt_tokens = prompt_fixed_token_count() + estimated_audio_tokens;
     estimated_total_tokens = estimated_prompt_tokens + cfg->max_new_tokens;
     estimated_total_blocks = (estimated_prompt_tokens + block_size - 1) / block_size;
     if (estimated_total_blocks < 1) {

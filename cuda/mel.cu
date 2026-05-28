@@ -244,9 +244,10 @@ void mel_spectrogram(const float *pcm, int num_samples,
                      __nv_bfloat16 *mel_out, int *out_frames) {
     mel_allocate_buffers();
 
-    // Calculate actual number of frames from input length
-    // Standard STFT: n_frames = floor((num_samples - N_FFT) / HOP) + 1
-    int n_frames = (num_samples >= N_FFT) ? (num_samples - N_FFT) / HOP + 1 : 1;
+    // Match WhisperFeatureExtractor's attention_mask frame count:
+    // input_features_mask.sum(-1) = ceil(num_samples / HOP).
+    int n_frames = (num_samples + HOP - 1) / HOP;
+    if (n_frames < 1) n_frames = 1;
     if (n_frames > N_FRAMES) n_frames = N_FRAMES;  // cap at max capacity
     
     *out_frames = n_frames;
