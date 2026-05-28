@@ -1,7 +1,9 @@
 NVCC     = /usr/local/cuda-12.8/bin/nvcc
 CUDA_INC = /usr/local/cuda-12.8/include
 CC       = gcc
+CXX      = g++
 CFLAGS   = -O2 -Wall -Iinclude -I$(CUDA_INC)
+CXXFLAGS = -O2 -Wall -I$(CUDA_INC)
 NVFLAGS  = -O2 -std=c++17 -arch=sm_120 -Iinclude --compiler-options "-Wall -Wno-unused-function"
 TORCH_RPATH = /data/fwsr/glm-asr/GLM-ASR/venv/lib/python3.12/site-packages/torch/lib
 LDFLAGS  = -L/usr/local/cuda-12.8/lib64 -lcublas -lcublasLt -lcufft -lcudart -lcuda -lm -ldl
@@ -9,6 +11,7 @@ LDRPATH  = -Xlinker --disable-new-dtags -Xlinker -rpath -Xlinker $(TORCH_RPATH)
 
 BUILD    = build
 TARGET   = glm_asr_infer
+THIN_TARGET = $(BUILD)/libthin_fa2_wrapper.so
 BENCH_TARGET = encoder_attn_bench
 BENCH_SRC    = encoder_attn_bench.cu
 BENCH_OBJ    = $(BUILD)/encoder_attn_bench.o
@@ -24,7 +27,7 @@ C_OBJ    = $(patsubst src/%.c,$(BUILD)/%.o,$(C_SRC))
 CU_OBJ   = $(patsubst cuda/%.cu,$(BUILD)/%.cu.o,$(CU_SRC))
 EXTRA_OBJ= $(BUILD)/flash_fwd_vllm.o
 
-all: $(BUILD) $(TARGET)
+all: $(BUILD) $(THIN_TARGET) $(TARGET)
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -34,6 +37,9 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 
 $(BUILD)/flash_fwd_vllm.o: cuda/flash_fwd_vllm.c | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(THIN_TARGET): cuda/thin_wrapper.cpp | $(BUILD)
+	$(CXX) -shared -fPIC $(CXXFLAGS) -o $@ $< -L/usr/local/cuda-12.8/lib64 -lcudart -ldl
 
 $(BUILD)/%.cu.o: cuda/%.cu | $(BUILD)
 	$(NVCC) $(NVFLAGS) -c $< -o $@
