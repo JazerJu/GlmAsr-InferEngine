@@ -269,6 +269,123 @@ make tma-bench
 ./tma_copy_bench 20000
 ```
 
+## ORCHESTRATOR / TASK QUEUE / LIVE SESSIONS
+
+The production-facing orchestration script lives outside this repo at
+`/data/fwsr/glm-asr/dir/orchestrator.py`. It owns file-level work around the
+C engine:
+
+- decode arbitrary input audio to mono 16 kHz WAV
+- split long audio into <=30s chunks
+- batch chunks through the `Infer-engine` daemon
+- optionally run `forcealigner-engine` after ASR
+- write transcript TSV plus word-level or sentence-level SRT
+
+The C engine does **not** split audio by itself. For files longer than the
+model's 30s window, use the orchestrator or an external VAD/segmenter.
+
+### Offline one-shot
+
+```bash
+MODEL_BF16=/data/.cache/huggingface/hub/models--zai-org--GLM-ASR-Nano-2512/snapshots/61ba4e0b3309b6656edea3e93e419f7bd5c61957
+FA_MODEL=/path/to/forcealigner/model
+
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --audio /path/to/input.mp3 \
+  --model "$MODEL_BF16" \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --fa-model "$FA_MODEL" \
+  --subtitle-mode sentence \
+  --output /data/fwsr/glm-asr/dir/output/input_sentence.srt
+```
+
+Use `--subtitle-mode word` for word-level SRT, `--subtitle-mode sentence` for
+sentence cues, and `--asr-only` to skip ForceAligner and only write the ASR
+transcript TSV.
+
+### Persistent Task Queue
+
+Submit tasks without immediately running them:
+
+```bash
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --submit \
+  --audio /path/to/input.mp3 \
+  --model "$MODEL_BF16" \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --fa-model "$FA_MODEL" \
+  --subtitle-mode sentence \
+  --output /data/fwsr/glm-asr/dir/output/input_sentence.srt
+```
+
+Run queued work:
+
+```bash
+python3 /data/fwsr/glm-asr/dir/orchestrator.py --run-queue
+python3 /data/fwsr/glm-asr/dir/orchestrator.py --status <task_id>
+```
+
+Queue behavior:
+
+- task directories live under `/data/fwsr/glm-asr/dir/tasks/<task_id>/`
+- per-task progress is in `status.json`
+- daemon stderr/logs are written under each task's `logs/` directory and
+  `/data/fwsr/glm-asr/dir/tasks/worker_logs/`
+- `--run-queue` is ASR-first: it drains queued ASR windows across tasks before
+  starting ForceAligner
+- `--asr-window-chunks` controls how many chunks the Python orchestrator submits
+  before re-scanning the queue; it is separate from the engine's
+  `GLMASR_MAX_SEQS=256`
+
+### Live Sessions
+
+For VAD/live-stream use, do not create one task directory per segment. Create a
+single live session, append VAD chunks to it, then run or watch the session.
+Session data lives under `/data/fwsr/glm-asr/dir/live_sessions/<session_id>/`.
+
+```bash
+# Create one appendable live session.
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --live-create lecture_live \
+  --model "$MODEL_BF16" \
+  --mel /data/fwsr/glm-asr/output/mel_filters.bin \
+  --subtitle-mode sentence \
+  --output /data/fwsr/glm-asr/dir/output/lecture_live.srt
+
+# Append VAD chunks. If --start-sec is omitted, it starts at the previous end.
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --live-append lecture_live \
+  --audio /tmp/vad_chunk_000.wav \
+  --start-sec 0.0
+
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --live-append lecture_live \
+  --audio /tmp/vad_chunk_001.wav
+
+# Process pending chunks once, or keep polling with --watch.
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --run-live lecture_live \
+  --live-batch-size 32
+
+python3 /data/fwsr/glm-asr/dir/orchestrator.py \
+  --run-live lecture_live \
+  --watch \
+  --poll-sec 0.5
+
+python3 /data/fwsr/glm-asr/dir/orchestrator.py --live-status lecture_live
+```
+
+Live mode is ASR-only by design. It writes:
+
+- `segments.jsonl`: appended VAD segment manifest
+- `transcript.tsv`: per-segment ASR text
+- the configured `.srt` output path
+- `logs/orchestrator.log` and `logs/infer.stderr.log`
+
+Live SRT timing uses the VAD segment start/end times. Sentence and word cues are
+approximate within each segment; use the offline ForceAligner path when precise
+word timestamps are required.
+
 ### NSYS profiling (pad30s encoder-only)
 
 ```bash
