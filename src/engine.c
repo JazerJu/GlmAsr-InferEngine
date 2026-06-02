@@ -132,6 +132,33 @@ static void engine_reserve_bf16_buffer(bf16_t **ptr,
     *capacity = needed;
 }
 
+static void engine_reserve_int_buffer(int **ptr,
+                                      uint64_t *capacity,
+                                      uint64_t needed,
+                                      const char *name) {
+    cudaError_t err;
+
+    if (needed == 0 || *capacity >= needed) {
+        return;
+    }
+    if (*ptr != NULL) {
+        cudaFree(*ptr);
+        *ptr = NULL;
+    }
+    err = cudaMalloc((void **)ptr, (size_t)needed * sizeof(int));
+    CHECK(err == cudaSuccess, "cudaMalloc %s failed: %s", name, cudaGetErrorString(err));
+    *capacity = needed;
+}
+
+static void engine_reserve_prefill_workspace(Engine *eng, uint64_t tokens) {
+    CHECK(eng != NULL, "engine_reserve_prefill_workspace called with NULL engine");
+    engine_reserve_int_buffer(&eng->ws_d_pf_ids, &eng->ws_d_pf_ids_capacity,
+                              tokens, "ws_d_pf_ids");
+    engine_reserve_bf16_buffer(&eng->ws_d_pf_input, &eng->ws_d_pf_input_capacity,
+                               tokens * (uint64_t)eng->model->cfg.dec_hidden,
+                               "ws_d_pf_input");
+}
+
 static void engine_profile_note_audio_alloc(Engine *eng, uint64_t bytes) {
     if (eng == NULL || !eng->profile.enabled || bytes == 0) {
         return;
@@ -384,6 +411,13 @@ static void engine_profile_report(Engine *eng, const char *scope) {
             eng->profile.running_peak,
             eng->profile.free_blocks_low_water,
             total_blocks);
+    fprintf(stderr,
+            "  scheduler kv preemptions=%" PRIu64
+            " self_preemptions=%" PRIu64
+            " appended_blocks=%" PRIu64 "\n",
+            eng->scheduler.preemptions,
+            eng->scheduler.self_preemptions,
+            eng->scheduler.appended_blocks);
     engine_profile_print_hist("prefill_batch_hist", eng->profile.prefill_batch_hist);
     engine_profile_print_hist("decode_batch_hist", eng->profile.decode_batch_hist);
     fprintf(stderr,
@@ -438,9 +472,7 @@ static void engine_alloc_workspace(Engine *eng) {
     int max_samples = max_frames * 160 + 400;
     int max_conv2 = (max_frames + 2 - 3) / 2 + 1;
     int max_concat = max_conv2 / 4;
-    int max_audio_tokens = audio_tokens_from_feature_frames(max_frames);
-    int max_total_seq = prompt_fixed_token_count() + max_audio_tokens + cfg->max_new_tokens;
-    int max_batched_tokens = engine_max_batched_tokens();
+    int max_prefill_tokens = prompt_fixed_token_count() + audio_tokens_from_feature_frames(max_frames);
     cudaError_t err;
 
     err = cudaMalloc((void**)&eng->ws_d_pcm, (size_t)max_samples * sizeof(float));
@@ -458,14 +490,7 @@ static void engine_alloc_workspace(Engine *eng) {
     err = cudaMalloc((void**)&eng->ws_d_proj1, (size_t)max_concat * cfg->proj_mid * sizeof(bf16_t));
     CHECK(err == cudaSuccess, "ws_d_proj1 alloc failed: %s", cudaGetErrorString(err));
 
-    if (max_batched_tokens < max_total_seq) {
-        max_batched_tokens = max_total_seq;
-    }
-
-    err = cudaMalloc((void**)&eng->ws_d_pf_ids, (size_t)max_batched_tokens * sizeof(int));
-    CHECK(err == cudaSuccess, "ws_d_pf_ids alloc failed: %s", cudaGetErrorString(err));
-    err = cudaMalloc((void**)&eng->ws_d_pf_input, (size_t)max_batched_tokens * cfg->dec_hidden * sizeof(bf16_t));
-    CHECK(err == cudaSuccess, "ws_d_pf_input alloc failed: %s", cudaGetErrorString(err));
+    engine_reserve_prefill_workspace(eng, (uint64_t)max_prefill_tokens);
 
     err = cudaMalloc((void**)&eng->ws_d_prev_ids, (size_t)eng->max_seqs * sizeof(int));
     CHECK(err == cudaSuccess, "ws_d_prev_ids alloc failed: %s", cudaGetErrorString(err));
@@ -504,6 +529,8 @@ static void engine_free_workspace(Engine *eng) {
     if (eng->ws_d_proj1) { cudaFree(eng->ws_d_proj1); eng->ws_d_proj1 = NULL; }
     if (eng->ws_d_pf_ids) { cudaFree(eng->ws_d_pf_ids); eng->ws_d_pf_ids = NULL; }
     if (eng->ws_d_pf_input) { cudaFree(eng->ws_d_pf_input); eng->ws_d_pf_input = NULL; }
+    eng->ws_d_pf_ids_capacity = 0;
+    eng->ws_d_pf_input_capacity = 0;
     if (eng->ws_d_prev_ids) { cudaFree(eng->ws_d_prev_ids); eng->ws_d_prev_ids = NULL; }
     if (eng->ws_d_seq_lens) { cudaFree(eng->ws_d_seq_lens); eng->ws_d_seq_lens = NULL; }
     if (eng->ws_d_batch_q) { cudaFree(eng->ws_d_batch_q); eng->ws_d_batch_q = NULL; }
@@ -786,6 +813,247 @@ static int prepare_scheduler_kv_pool(Model *m, int max_seqs) {
     return 0;
 }
 
+static int mixed_batch(Engine *eng,
+                       ScheduleResult *sr,
+                       const Tensor *embed_tokens,
+                       const Tensor *lm_head_w);
+static int decode_batch(Engine *eng,
+                        ScheduleResult *sr,
+                        const Tensor *embed_tokens,
+                        const Tensor *lm_head_w);
+
+static int init_temp_warmup_kv_pool(Model *m, int max_seqs, int max_batched_tokens,
+                                    int *out_warmup_seqs) {
+    int block_size;
+    int max_audio_tokens;
+    int max_prompt_tokens;
+    int blocks_per_seq;
+    int warmup_seqs;
+    int total_blocks;
+
+    if (m == NULL || m->kv_pool == NULL || out_warmup_seqs == NULL) {
+        return -1;
+    }
+
+    block_size = m->kv_pool->block_size > 0 ? m->kv_pool->block_size : KV_DEFAULT_BLOCK_SIZE;
+    max_audio_tokens = audio_tokens_from_feature_frames(m->cfg.max_audio_frames);
+    max_prompt_tokens = prompt_fixed_token_count() + max_audio_tokens;
+    blocks_per_seq = (max_prompt_tokens + block_size - 1) / block_size;
+    if (blocks_per_seq < 1) {
+        blocks_per_seq = 1;
+    }
+
+    warmup_seqs = max_seqs;
+    if (max_batched_tokens > 0) {
+        int token_capped_seqs = max_batched_tokens / max_prompt_tokens;
+        if (token_capped_seqs < 1) {
+            token_capped_seqs = 1;
+        }
+        if (token_capped_seqs < warmup_seqs) {
+            warmup_seqs = token_capped_seqs;
+        }
+    }
+
+    total_blocks = warmup_seqs * blocks_per_seq;
+    if (total_blocks < blocks_per_seq) {
+        total_blocks = blocks_per_seq;
+    }
+
+    kv_pool_free(m->kv_pool);
+    m->kv_pool->max_seqs = max_seqs;
+    m->kv_pool->max_blocks_per_seq = blocks_per_seq;
+    while (total_blocks >= blocks_per_seq) {
+        if (kv_pool_init(m->kv_pool, total_blocks, block_size,
+                         m->cfg.dec_layers, m->cfg.dec_kv_heads,
+                         m->cfg.dec_head_dim) == 0) {
+            *out_warmup_seqs = total_blocks / blocks_per_seq;
+            fprintf(stderr,
+                    "Runtime warmup KV: temp_blocks=%d warmup_seqs=%d blocks_per_seq=%d\n",
+                    total_blocks, *out_warmup_seqs, blocks_per_seq);
+            return 0;
+        }
+        total_blocks /= 2;
+    }
+
+    return -1;
+}
+
+static void reserve_runtime_warmup_workspace(Engine *eng, int warmup_seqs) {
+    ModelConfig *cfg;
+    int max_audio_tokens;
+    int enc_tokens_per_seq;
+    int audio_compute_tokens_per_seq;
+    uint64_t total_encoder_tokens;
+    uint64_t total_audio_tokens;
+    uint64_t total_prefill_tokens;
+
+    CHECK(eng != NULL && eng->model != NULL, "reserve_runtime_warmup_workspace called before engine init");
+    cfg = &eng->model->cfg;
+    max_audio_tokens = audio_tokens_from_feature_frames(cfg->max_audio_frames);
+    enc_tokens_per_seq = max_audio_tokens * 4 + 4;
+    audio_compute_tokens_per_seq = enc_tokens_per_seq / 4;
+    if (warmup_seqs < 1) {
+        warmup_seqs = 1;
+    }
+    total_encoder_tokens = (uint64_t)warmup_seqs * (uint64_t)enc_tokens_per_seq;
+    total_audio_tokens = (uint64_t)warmup_seqs * (uint64_t)audio_compute_tokens_per_seq;
+    total_prefill_tokens = (uint64_t)warmup_seqs *
+                           (uint64_t)(prompt_fixed_token_count() + max_audio_tokens);
+
+    engine_reserve_bf16_buffer(&eng->ws_d_batch_enc, &eng->ws_d_batch_enc_capacity,
+                               total_encoder_tokens * (uint64_t)cfg->enc_hidden,
+                               "ws_d_batch_enc");
+    engine_reserve_bf16_buffer(&eng->ws_d_batch_concat, &eng->ws_d_batch_concat_capacity,
+                               total_audio_tokens * (uint64_t)cfg->enc_hidden * 4ULL,
+                               "ws_d_batch_concat");
+    engine_reserve_bf16_buffer(&eng->ws_d_batch_proj1, &eng->ws_d_batch_proj1_capacity,
+                               total_audio_tokens * (uint64_t)cfg->proj_mid,
+                               "ws_d_batch_proj1");
+    engine_reserve_bf16_buffer(&eng->ws_d_batch_audio, &eng->ws_d_batch_audio_capacity,
+                               total_audio_tokens * (uint64_t)cfg->dec_hidden,
+                               "ws_d_batch_audio");
+    engine_reserve_prefill_workspace(eng, total_prefill_tokens);
+}
+
+static int run_runtime_memory_warmup(Engine *eng, int max_batched_tokens) {
+    ModelConfig *cfg;
+    float *dummy_pcm = NULL;
+    Tensor *embed_tokens;
+    Tensor *lm_head_w;
+    int warmup_seqs = 0;
+    int max_samples;
+    int submitted = 0;
+    int steps = 0;
+    int decode_warmup = 0;
+
+    if (eng == NULL || eng->model == NULL || eng->model->kv_pool == NULL ||
+        eng->mel_filters.data == NULL) {
+        return -1;
+    }
+
+    cfg = &eng->model->cfg;
+    embed_tokens = ws_get(&eng->model->ws, "language_model.model.embed_tokens.weight");
+    lm_head_w = ws_get(&eng->model->ws, "language_model.lm_head.weight");
+    CHECK(embed_tokens != NULL, "embed_tokens weight not found during warmup");
+    CHECK(lm_head_w != NULL, "lm_head weight not found during warmup");
+
+    if (init_temp_warmup_kv_pool(eng->model, eng->max_seqs, max_batched_tokens,
+                                 &warmup_seqs) != 0) {
+        return -1;
+    }
+    reserve_runtime_warmup_workspace(eng, warmup_seqs);
+
+    scheduler_free(&eng->scheduler);
+    scheduler_init(&eng->scheduler, eng->model->kv_pool,
+                   eng->max_seqs, max_batched_tokens);
+
+    max_samples = cfg->max_audio_frames * 160;
+    dummy_pcm = (float *) calloc((size_t) max_samples, sizeof(*dummy_pcm));
+    if (dummy_pcm == NULL) {
+        return -1;
+    }
+    for (int i = 0; i < max_samples; ++i) {
+        dummy_pcm[i] = ((i / 80) & 1) ? 0.05f : -0.05f;
+    }
+
+    for (int i = 0; i < warmup_seqs; ++i) {
+        if (engine_submit(eng, dummy_pcm, max_samples) < 0) {
+            break;
+        }
+        submitted++;
+    }
+    free(dummy_pcm);
+    dummy_pcm = NULL;
+
+    if (submitted <= 0) {
+        return -1;
+    }
+
+    while (eng->scheduler.waiting_len > 0 && steps < submitted + 8) {
+        ScheduleResult *sr = scheduler_schedule(&eng->scheduler);
+        if (sr == NULL || sr->num_seqs <= 0) {
+            break;
+        }
+        mixed_batch(eng, sr, embed_tokens, lm_head_w);
+        scheduler_postprocess(&eng->scheduler, sr);
+        steps++;
+    }
+
+    if (eng->scheduler.running_len > 0) {
+        ScheduleResult decode_sr;
+        int decode_count = eng->scheduler.running_len;
+        if (decode_count > eng->max_seqs) {
+            decode_count = eng->max_seqs;
+        }
+        decode_sr.seqs = (Sequence **) malloc((size_t) decode_count * sizeof(*decode_sr.seqs));
+        decode_sr.seq_input_lens = (int *) malloc((size_t) decode_count * sizeof(*decode_sr.seq_input_lens));
+        decode_sr.seq_cached_lens = (int *) malloc((size_t) decode_count * sizeof(*decode_sr.seq_cached_lens));
+        CHECK(decode_sr.seqs != NULL && decode_sr.seq_input_lens != NULL && decode_sr.seq_cached_lens != NULL,
+              "Failed to allocate runtime decode warmup schedule");
+        decode_sr.num_seqs = decode_count;
+        decode_sr.type = STEP_DECODE;
+        for (int i = 0; i < decode_count; ++i) {
+            Sequence *seq = eng->scheduler.running[i];
+            decode_sr.seqs[i] = seq;
+            decode_sr.seq_input_lens[i] = 1;
+            decode_sr.seq_cached_lens[i] = seq != NULL ? seq->total_seq_len : 0;
+        }
+        decode_warmup = 1;
+        decode_batch(eng, &decode_sr, embed_tokens, lm_head_w);
+        free(decode_sr.seq_cached_lens);
+        free(decode_sr.seq_input_lens);
+        free(decode_sr.seqs);
+    }
+
+    cudaDeviceSynchronize();
+    fprintf(stderr,
+            "Runtime warmup complete: submitted=%d prefill_steps=%d decode_warmup=%d running=%d waiting=%d\n",
+            submitted, steps, decode_warmup, eng->scheduler.running_len, eng->scheduler.waiting_len);
+    return 0;
+}
+
+int engine_prepare_runtime_kv_pool(Engine *eng) {
+    int max_batched_tokens;
+
+    if (eng == NULL || eng->model == NULL || eng->model->kv_pool == NULL) {
+        return -1;
+    }
+    if (eng->runtime_kv_prepared) {
+        return 0;
+    }
+    if (eng->mel_filters.data == NULL) {
+        fprintf(stderr, "ERROR: runtime KV warmup requires mel filters to be loaded first\n");
+        return -1;
+    }
+
+    max_batched_tokens = engine_max_batched_tokens();
+
+    /* Allow the temporary warmup requests to use the normal engine path. */
+    eng->runtime_kv_prepared = 1;
+    if (run_runtime_memory_warmup(eng, max_batched_tokens) != 0) {
+        eng->runtime_kv_prepared = 0;
+        return -1;
+    }
+
+    engine_reset_batch(eng);
+    scheduler_free(&eng->scheduler);
+    if (eng->model->kv_pool) {
+        kv_pool_free(eng->model->kv_pool);
+    }
+
+    if (prepare_scheduler_kv_pool(eng->model, eng->max_seqs) != 0) {
+        eng->runtime_kv_prepared = 0;
+        return -1;
+    }
+    scheduler_init(&eng->scheduler, eng->model->kv_pool,
+                   eng->max_seqs, max_batched_tokens);
+    eng->next_request_id = 0;
+    eng->runtime_kv_prepared = 1;
+    fprintf(stderr,
+            "Runtime KV pool prepared after real prefill+decode warmup\n");
+    return 0;
+}
+
 static bf16_t* encode_audio(Engine *eng, const float *pcm, int num_samples, int *out_n_audio_tokens) {
     Model *m = eng->model;
     cublasHandle_t handle = (cublasHandle_t)m->cublas;
@@ -1005,9 +1273,6 @@ static int materialize_sequence_prompt(Engine *eng, Sequence *seq) {
     seq->estimated_total_blocks = (total_seq + eng->model->kv_pool->block_size - 1) /
                                   eng->model->kv_pool->block_size;
     free(prompt_ids);
-    free(seq->pcm);
-    seq->pcm = NULL;
-    seq->num_samples = 0;
     return 0;
 }
 
@@ -1072,6 +1337,7 @@ static int prefill_sequence(Engine *eng,
     }
 
     start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    engine_reserve_prefill_workspace(eng, (uint64_t)total_seq);
     cudaMemcpy(eng->ws_d_pf_ids, seq->prompt_token_ids,
                (size_t)total_seq * sizeof(int), cudaMemcpyHostToDevice);
     prefix_tokens = 3;
@@ -1179,6 +1445,7 @@ static int prefill_batch(Engine *eng,
     int *audio_tokens = NULL;
     int *audio_compute_tokens = NULL;
     int *audio_offsets = NULL;
+    int *replay_counts = NULL;
     int *enc_seq_lens = NULL;
     int *enc_seq_offsets = NULL;
     int num_prefill = 0;
@@ -1211,6 +1478,8 @@ static int prefill_batch(Engine *eng,
     CHECK(audio_compute_tokens != NULL, "Failed to allocate batched audio compute token scratch");
     audio_offsets = (int *) calloc((size_t) sr->num_seqs, sizeof(*audio_offsets));
     CHECK(audio_offsets != NULL, "Failed to allocate batched audio offset scratch");
+    replay_counts = (int *) calloc((size_t) sr->num_seqs, sizeof(*replay_counts));
+    CHECK(replay_counts != NULL, "Failed to allocate batched replay count scratch");
     enc_seq_lens = (int *) calloc((size_t) sr->num_seqs, sizeof(*enc_seq_lens));
     CHECK(enc_seq_lens != NULL, "Failed to allocate batched encoder seq len scratch");
     enc_seq_offsets = (int *) calloc((size_t) sr->num_seqs, sizeof(*enc_seq_offsets));
@@ -1292,6 +1561,7 @@ static int prefill_batch(Engine *eng,
     if (num_prefill <= 0) {
         free(enc_seq_offsets);
         free(enc_seq_lens);
+        free(replay_counts);
         free(audio_offsets);
         free(audio_compute_tokens);
         free(audio_tokens);
@@ -1325,20 +1595,40 @@ static int prefill_batch(Engine *eng,
     for (int i = 0; i < num_prefill; i++) {
         Sequence *seq = prefill_seqs[i];
         int *prompt_ids = NULL;
+        int prompt_len = 0;
         int total_seq = 0;
+        int replay = seq->n_generated;
+        int *combined_ids = NULL;
 
-        CHECK(build_prompt_input_ids(cfg, audio_tokens[i], &prompt_ids, &total_seq) == 0,
+        if (replay < 0) {
+            replay = 0;
+        }
+        if (replay > seq->max_new_tokens) {
+            replay = seq->max_new_tokens;
+        }
+        replay_counts[i] = replay;
+
+        CHECK(build_prompt_input_ids(cfg, audio_tokens[i], &prompt_ids, &prompt_len) == 0,
               "build_prompt_input_ids failed for seq %d", seq->seq_id);
-        seq_set_prompt(seq, prompt_ids, total_seq, audio_tokens[i], NULL);
+        total_seq = prompt_len + replay;
+        combined_ids = (int *) malloc((size_t) total_seq * sizeof(*combined_ids));
+        CHECK(combined_ids != NULL, "Failed to allocate prefill replay ids");
+        memcpy(combined_ids, prompt_ids, (size_t) prompt_len * sizeof(*combined_ids));
+        if (replay > 0) {
+            CHECK(seq->generated_ids != NULL, "preempted seq %d has no generated ids", seq->seq_id);
+            memcpy(combined_ids + prompt_len,
+                   seq->generated_ids,
+                   (size_t) replay * sizeof(*combined_ids));
+        }
+
+        seq_set_prompt(seq, combined_ids, total_seq, audio_tokens[i], NULL);
         seq->estimated_audio_tokens = audio_tokens[i];
-        seq->estimated_prompt_tokens = total_seq;
+        seq->estimated_prompt_tokens = prompt_len;
         seq->estimated_total_tokens = total_seq + seq->max_new_tokens;
         seq->estimated_total_blocks = (total_seq + m->kv_pool->block_size - 1) /
                                       m->kv_pool->block_size;
         free(prompt_ids);
-        free(seq->pcm);
-        seq->pcm = NULL;
-        seq->num_samples = 0;
+        free(combined_ids);
     }
     if (eng->profile.enabled) {
         elapsed_ns = engine_now_ns() - start_ns;
@@ -1383,6 +1673,7 @@ static int prefill_batch(Engine *eng,
     }
 
     start_ns = eng->profile.enabled ? engine_now_ns() : 0;
+    engine_reserve_prefill_workspace(eng, (uint64_t)total_tokens);
     err = cudaMemcpy(eng->ws_d_pf_ids, h_prefill_ids,
                      (size_t) total_tokens * sizeof(*h_prefill_ids),
                      cudaMemcpyHostToDevice);
@@ -1454,10 +1745,15 @@ static int prefill_batch(Engine *eng,
     for (int i = 0; i < num_prefill; i++) {
         Sequence *seq = prefill_seqs[i];
         int first_token = sampled_tokens[i];
+        int replay = replay_counts[i];
 
         seq->total_seq_len = seq_lens[i];
-        seq->generated_ids[0] = first_token;
-        seq->n_generated = 1;
+        if (replay < seq->max_new_tokens) {
+            seq->generated_ids[replay] = first_token;
+            seq->n_generated = replay + 1;
+        } else {
+            seq->n_generated = replay;
+        }
         if (is_eos(first_token, cfg)) {
             seq->eos_reason = 1;
         } else if (seq->n_generated >= seq->max_new_tokens) {
@@ -1471,6 +1767,7 @@ static int prefill_batch(Engine *eng,
     free(h_prefill_ids);
     free(enc_seq_offsets);
     free(enc_seq_lens);
+    free(replay_counts);
     free(audio_offsets);
     free(audio_compute_tokens);
     free(audio_tokens);
@@ -1758,6 +2055,9 @@ int engine_init(Engine *eng, const char *model_dir) {
         eng->model = NULL;
         return -1;
     }
+    if (eng->model->kv_pool != NULL) {
+        kv_pool_free(eng->model->kv_pool);
+    }
 
     {
         char tok_path[512];
@@ -1785,15 +2085,18 @@ int engine_init(Engine *eng, const char *model_dir) {
     }
 
     engine_alloc_workspace(eng);
-    if (eng->model->kv_pool) {
-        prepare_scheduler_kv_pool(eng->model, eng->max_seqs);
-    }
     scheduler_init(&eng->scheduler, eng->model->kv_pool,
                    eng->max_seqs, max_batched_tokens);
-    fprintf(stderr,
-            "Scheduler config: max_seqs=%d, max_batched_tokens=%d\n",
-            eng->max_seqs,
-            max_batched_tokens);
+    if (max_batched_tokens > 0) {
+        fprintf(stderr,
+                "Scheduler config: max_seqs=%d, max_batched_tokens=%d\n",
+                eng->max_seqs, max_batched_tokens);
+    } else {
+        fprintf(stderr,
+                "Scheduler config: max_seqs=%d, max_batched_tokens=disabled\n",
+                eng->max_seqs);
+    }
+    eng->runtime_kv_prepared = 0;
     eng->profile.enabled = engine_profile_enabled_from_env();
     engine_profile_reset(eng);
 
@@ -1923,6 +2226,9 @@ int engine_submit(Engine *eng, const float *pcm, int num_samples) {
     }
 
     if (!eng || !eng->model || !eng->model->kv_pool || pcm == NULL || num_samples <= 0) {
+        return -1;
+    }
+    if (!eng->runtime_kv_prepared && engine_prepare_runtime_kv_pool(eng) != 0) {
         return -1;
     }
     slot_idx = engine_acquire_slot(eng);
@@ -2080,6 +2386,7 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
     CHECK(build_prompt_input_ids(cfg, actual_audio_tokens, &h_input_ids, &total_seq) == 0,
           "Failed to build prompt token IDs");
 
+    engine_reserve_prefill_workspace(eng, (uint64_t)total_seq);
     cudaMemcpy(eng->ws_d_pf_ids, h_input_ids, (size_t)total_seq * sizeof(int), cudaMemcpyHostToDevice);
     free(h_input_ids);
     h_input_ids = NULL;

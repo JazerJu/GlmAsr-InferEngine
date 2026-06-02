@@ -15,7 +15,7 @@ static int test_sequence_prompt_copy(void) {
     Sequence seq;
     int prompt[] = {11, 22, 33, 44};
 
-    seq_init(&seq, 7, 12);
+    seq_init(&seq, 7, 7, 12);
     seq_set_prompt(&seq, prompt, 4, 2, (bf16_t *) 0x1234);
 
     if (!expect_true(seq.seq_id == 7, "seq_init sets seq_id") ||
@@ -42,7 +42,7 @@ static int init_pool(KVPool *pool, int num_blocks, int block_size, int max_seqs,
     return kv_pool_init(pool, num_blocks, block_size, 1, 1, 1) == 0;
 }
 
-static int test_prefill_and_reserved_decode(void) {
+static int test_prefill_and_incremental_decode(void) {
     KVPool pool;
     Scheduler sch;
     Sequence a;
@@ -52,15 +52,15 @@ static int test_prefill_and_reserved_decode(void) {
     ScheduleResult *res;
     int ok = 1;
 
-    if (!init_pool(&pool, 4, 4, 2, 4)) {
-        fprintf(stderr, "FAIL: kv_pool_init for reserved decode test\n");
+    if (!init_pool(&pool, 4, 4, 4, 4)) {
+        fprintf(stderr, "FAIL: kv_pool_init for incremental decode test\n");
         return 0;
     }
 
-    scheduler_init(&sch, &pool, 2, 8);
+    scheduler_init(&sch, &pool, 4, 8);
 
-    seq_init(&a, 1, 2);
-    seq_init(&b, 2, 1);
+    seq_init(&a, 1, 0, 2);
+    seq_init(&b, 2, 1, 1);
     seq_set_prompt(&a, prompt_a, 3, 0, NULL);
     seq_set_prompt(&b, prompt_b, 4, 0, NULL);
 
@@ -71,9 +71,9 @@ static int test_prefill_and_reserved_decode(void) {
     ok &= expect_true(res != NULL, "prefill returns a result");
     ok &= expect_true(res->type == STEP_PREFILL, "first schedule is prefill");
     ok &= expect_true(res->num_seqs == 2, "prefill admits both sequences");
-    ok &= expect_true(pool.free_top == 0, "prefill reserves all blocks");
-    ok &= expect_true(a.bt.num_blocks == 2, "seq A reserves two blocks");
-    ok &= expect_true(b.bt.num_blocks == 2, "seq B reserves two blocks");
+    ok &= expect_true(pool.free_top == 2, "prefill reserves prefix blocks only");
+    ok &= expect_true(a.bt.num_blocks == 1, "seq A reserves one prefix block");
+    ok &= expect_true(b.bt.num_blocks == 1, "seq B reserves one prefix block");
 
     scheduler_postprocess(&sch, res);
     ok &= expect_true(a.total_seq_len == 3, "prefill postprocess sets seq A length") &&
@@ -82,8 +82,8 @@ static int test_prefill_and_reserved_decode(void) {
     res = scheduler_schedule(&sch);
     ok &= expect_true(res != NULL, "decode returns a result");
     ok &= expect_true(res->type == STEP_DECODE, "second schedule is decode");
-    ok &= expect_true(res->num_seqs == 2, "decode keeps both running when blocks already reserved");
-    ok &= expect_true(sch.waiting_len == 0, "decode does not preempt reserved sequences");
+    ok &= expect_true(res->num_seqs == 2, "decode keeps both running before block boundary");
+    ok &= expect_true(sch.waiting_len == 0, "decode does not preempt before block boundary");
 
     scheduler_free(&sch);
     seq_free(&a);
@@ -108,8 +108,8 @@ static int test_decode_preemption(void) {
     }
 
     scheduler_init(&sch, &pool, 2, 8);
-    seq_init(&a, 10, 4);
-    seq_init(&b, 20, 4);
+    seq_init(&a, 10, 0, 4);
+    seq_init(&b, 20, 1, 4);
     a.seq_idx = 0;
     b.seq_idx = 1;
     a.status = SEQ_RUNNING;
@@ -159,10 +159,62 @@ static int test_decode_preemption(void) {
     return ok;
 }
 
+static int test_decode_self_preemption_when_no_victim(void) {
+    KVPool pool;
+    Scheduler sch;
+    Sequence a;
+    ScheduleResult *res;
+    int block_a;
+    int ok = 1;
+
+    if (!init_pool(&pool, 1, 4, 1, 4)) {
+        fprintf(stderr, "FAIL: kv_pool_init for self-preemption test\n");
+        return 0;
+    }
+
+    scheduler_init(&sch, &pool, 1, 8);
+    seq_init(&a, 30, 0, 4);
+    a.seq_idx = 0;
+    a.status = SEQ_RUNNING;
+    a.total_seq_len = 4;
+
+    block_table_init(&a.bt, &pool, a.seq_idx);
+    block_a = kv_pool_alloc_block(&pool);
+    if (!expect_true(block_a >= 0, "manual block reservation succeeds for self-preemption")) {
+        scheduler_free(&sch);
+        seq_free(&a);
+        kv_pool_free(&pool);
+        return 0;
+    }
+
+    a.bt.h_table[0] = block_a;
+    a.bt.num_blocks = 1;
+    block_table_upload(&a.bt);
+
+    sch.running[0] = &a;
+    sch.running_len = 1;
+
+    res = scheduler_schedule(&sch);
+    ok &= expect_true(res != NULL, "self-preemption schedule returns a result");
+    ok &= expect_true(res->type == STEP_DECODE, "self-preemption stays in decode phase");
+    ok &= expect_true(res->num_seqs == 0, "self-preempted sequence is not scheduled");
+    ok &= expect_true(sch.running_len == 0, "running queue is empty after self-preemption");
+    ok &= expect_true(sch.waiting_len == 1 && sch.waiting[0] == &a, "self-preempted sequence moves to waiting");
+    ok &= expect_true(a.status == SEQ_WAITING, "self-preempted sequence status becomes waiting");
+    ok &= expect_true(a.bt.num_blocks == 0, "self-preempted sequence releases all KV blocks");
+    ok &= expect_true(pool.free_top == 1, "self-preemption frees the block");
+
+    scheduler_free(&sch);
+    seq_free(&a);
+    kv_pool_free(&pool);
+    return ok;
+}
+
 int main(void) {
     if (!test_sequence_prompt_copy() ||
-        !test_prefill_and_reserved_decode() ||
-        !test_decode_preemption()) {
+        !test_prefill_and_incremental_decode() ||
+        !test_decode_preemption() ||
+        !test_decode_self_preemption_when_no_victim()) {
         return 1;
     }
 

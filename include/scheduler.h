@@ -1,6 +1,8 @@
 #ifndef GLMASR_SCHEDULER_H
 #define GLMASR_SCHEDULER_H
 
+#include <stdint.h>
+
 #include "sequence.h"
 #include "kv_pool.h"
 
@@ -28,6 +30,9 @@ typedef struct {
     int         max_batched_tokens;
     int         block_size;
     int         estimated_blocks_in_use;
+    uint64_t    preemptions;
+    uint64_t    self_preemptions;
+    uint64_t    appended_blocks;
 } Scheduler;
 
 typedef struct {

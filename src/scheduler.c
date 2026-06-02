@@ -5,6 +5,7 @@
 
 static int scheduler_prefix_tokens(const Sequence *seq) {
     int prompt_tokens;
+    int replay_tokens;
 
     if (seq == NULL) {
         return 0;
@@ -12,25 +13,25 @@ static int scheduler_prefix_tokens(const Sequence *seq) {
 
     prompt_tokens = seq->num_prompt_tokens > 0 ?
                     seq->num_prompt_tokens : seq->estimated_prompt_tokens;
-    return seq->total_seq_len > prompt_tokens ?
-           seq->total_seq_len : prompt_tokens;
+    replay_tokens = prompt_tokens;
+    if (seq->n_generated > 0) {
+        replay_tokens += seq->n_generated;
+    }
+    if (seq->total_seq_len > replay_tokens) {
+        return seq->total_seq_len;
+    }
+    return replay_tokens;
 }
 
 static int scheduler_required_blocks(const Scheduler *sch, const Sequence *seq) {
     int prefix_tokens;
-    int remaining_new_tokens;
 
     if (sch == NULL || seq == NULL || sch->block_size <= 0) {
         return 0;
     }
 
     prefix_tokens = scheduler_prefix_tokens(seq);
-    remaining_new_tokens = seq->max_new_tokens - seq->n_generated;
-    if (remaining_new_tokens < 0) {
-        remaining_new_tokens = 0;
-    }
-
-    return (prefix_tokens + remaining_new_tokens + sch->block_size - 1) / sch->block_size;
+    return (prefix_tokens + sch->block_size - 1) / sch->block_size;
 }
 
 static int scheduler_prefill_tokens(const Sequence *seq) {
@@ -83,43 +84,81 @@ static void scheduler_waiting_push_front(Scheduler *sch, Sequence *seq) {
     sch->waiting_len++;
 }
 
-static Sequence *scheduler_running_pop_last(Scheduler *sch) {
-    Sequence *seq;
-
-    if (sch == NULL || sch->running_len <= 0) {
-        return NULL;
+static int scheduler_running_remove_at(Scheduler *sch, int idx) {
+    if (sch == NULL || idx < 0 || idx >= sch->running_len) {
+        return 0;
     }
 
-    seq = sch->running[sch->running_len - 1];
-    sch->running[sch->running_len - 1] = NULL;
+    if (idx + 1 < sch->running_len) {
+        memmove(sch->running + idx, sch->running + idx + 1,
+                (size_t) (sch->running_len - idx - 1) * sizeof(*sch->running));
+    }
     sch->running_len--;
-    return seq;
+    sch->running[sch->running_len] = NULL;
+    return 1;
 }
 
-static int scheduler_preempt_one(Scheduler *sch, Sequence *preferred) {
+static int scheduler_preempt_sequence(Scheduler *sch, Sequence *victim) {
+    int i;
+
+    if (sch == NULL || victim == NULL) {
+        return 0;
+    }
+
+    for (i = 0; i < sch->running_len; ++i) {
+        if (sch->running[i] == victim) {
+            scheduler_running_remove_at(sch, i);
+            block_table_free(&victim->bt, sch->pool);
+            block_table_upload(&victim->bt);
+            victim->status = SEQ_WAITING;
+            scheduler_waiting_push_front(sch, victim);
+            sch->preemptions++;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int scheduler_is_already_scheduled(Sequence *seq,
+                                          Sequence **scheduled,
+                                          int num_scheduled) {
+    int i;
+
+    if (seq == NULL || scheduled == NULL || num_scheduled <= 0) {
+        return 0;
+    }
+
+    for (i = 0; i < num_scheduled; ++i) {
+        if (scheduled[i] == seq) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+static int scheduler_preempt_one_except(Scheduler *sch,
+                                        Sequence *exclude,
+                                        Sequence **scheduled,
+                                        int num_scheduled) {
     Sequence *victim;
+    int i;
 
     if (sch == NULL || sch->running_len <= 0) {
         return 0;
     }
 
-    if (sch->running_len == 1 && preferred != NULL) {
-        victim = preferred;
-        sch->running[0] = NULL;
-        sch->running_len = 0;
-    } else {
-        victim = scheduler_running_pop_last(sch);
+    for (i = sch->running_len - 1; i >= 0; --i) {
+        victim = sch->running[i];
+        if (victim != NULL &&
+            victim != exclude &&
+            !scheduler_is_already_scheduled(victim, scheduled, num_scheduled)) {
+            return scheduler_preempt_sequence(sch, victim);
+        }
     }
 
-    if (victim == NULL) {
-        return 0;
-    }
-
-    block_table_free(&victim->bt, sch->pool);
-    block_table_upload(&victim->bt);
-    victim->status = SEQ_WAITING;
-    scheduler_waiting_push_front(sch, victim);
-    return 1;
+    return 0;
 }
 
 static int scheduler_append_block(Sequence *seq, KVPool *pool) {
@@ -183,6 +222,9 @@ void scheduler_reset(Scheduler *sch) {
     sch->waiting_len = 0;
     sch->running_len = 0;
     sch->estimated_blocks_in_use = 0;
+    sch->preemptions = 0;
+    sch->self_preemptions = 0;
+    sch->appended_blocks = 0;
 }
 
 /*
@@ -250,7 +292,8 @@ ScheduleResult *scheduler_schedule(Scheduler *sch) {
         }
 
         prefill_tokens = scheduler_prefill_tokens(seq);
-        if (num_batched + prefill_tokens > sch->max_batched_tokens) {
+        if (sch->max_batched_tokens > 0 &&
+            num_batched + prefill_tokens > sch->max_batched_tokens) {
             break;
         }
 
@@ -288,6 +331,7 @@ ScheduleResult *scheduler_schedule(Scheduler *sch) {
      * shared decoder workspaces in ways that can perturb prefill sampling for
      * tail requests in long daemon RUNs. */
     if (prefill_count > 0) {
+        result.type = STEP_PREFILL;
         return &result;
     }
 
@@ -316,21 +360,33 @@ ScheduleResult *scheduler_schedule(Scheduler *sch) {
         }
 
         /* Check token budget */
-        if (num_batched + 1 > sch->max_batched_tokens) {
+        if (sch->max_batched_tokens > 0 &&
+            num_batched + 1 > sch->max_batched_tokens) {
             break;
         }
 
-        /* Ensure enough KV blocks */
+        /* Ensure enough KV blocks. Decode may preempt another running
+         * sequence to free a block; if there is no victim, preempt itself
+         * and skip this round. Prefill never preempts. */
         needed_blocks = (seq->total_seq_len + 1 + sch->block_size - 1) / sch->block_size;
         while (seq->bt.num_blocks < needed_blocks) {
             if (sch->pool != NULL && sch->pool->free_top <= 0) {
-                if (!scheduler_preempt_one(sch, NULL)) {
+                if (!scheduler_preempt_one_except(sch, seq, result.seqs, result.num_seqs)) {
+                    if (scheduler_preempt_sequence(sch, seq)) {
+                        sch->self_preemptions++;
+                    }
                     break;
                 }
             }
             if (scheduler_append_block(seq, sch->pool) != 0) {
                 break;
             }
+            sch->appended_blocks++;
+        }
+
+        if (seq->status != SEQ_RUNNING || seq->bt.num_blocks < needed_blocks) {
+            i--;
+            continue;
         }
 
         /* Add decode sequence to batch */

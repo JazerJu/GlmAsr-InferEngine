@@ -329,6 +329,13 @@ static int run_oneshot(int argc, char *argv[]) {
         free(audio_paths);
         return 1;
     }
+    if (engine_prepare_runtime_kv_pool(eng) != 0) {
+        fprintf(stderr, "ERROR: engine runtime KV preparation failed\n");
+        engine_free(eng);
+        free(eng);
+        free(audio_paths);
+        return 1;
+    }
 
     {
         struct timeval t_start, t_end;
@@ -473,6 +480,11 @@ static int run_daemon(void) {
             }
             if (load_mel_filters(eng, line + 4) != 0) {
                 fprintf(stderr, "ERROR: load_mel_filters failed\n");
+                printf("READY\n");
+                continue;
+            }
+            if (engine_prepare_runtime_kv_pool(eng) != 0) {
+                fprintf(stderr, "ERROR: engine runtime KV preparation failed\n");
                 printf("READY\n");
                 continue;
             }

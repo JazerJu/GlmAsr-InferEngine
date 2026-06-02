@@ -17,12 +17,12 @@ extern "C" {
  *
  * Each block holds `block_size` consecutive tokens.
  * Per block per layer: block_size * kv_heads * head_dim * 2 bytes (bf16).
- * For GLM-ASR with block_size=256, kv_heads=4, head_dim=128:
- *   256 * 4 * 128 * 2 = 256 KB per block per layer.
- *   28 layers * 512 KB = 14 MB per block total.
+ * For GLM-ASR with block_size=128, kv_heads=4, head_dim=128:
+ *   128 * 4 * 128 * 2 = 128 KB per block per layer.
+ *   28 layers * 256 KB = 7 MB per block total.
  */
 
-#define KV_DEFAULT_BLOCK_SIZE 256
+#define KV_DEFAULT_BLOCK_SIZE 128
 
 typedef struct {
     void    *k_cache;           /* GPU: [num_blocks, block_size, kv_heads, head_dim] bf16 */
@@ -35,7 +35,7 @@ typedef struct {
     int      free_top;          /* stack pointer (next pop index) */
     int      num_blocks;        /* total allocated blocks */
 
-    int      block_size;        /* tokens per block (default 256) */
+    int      block_size;        /* tokens per block (default 128) */
     int      num_layers;        /* decoder layers (28) */
     int      kv_heads;          /* 4 */
     int      head_dim;          /* 128 */

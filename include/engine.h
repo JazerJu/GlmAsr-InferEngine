@@ -82,6 +82,7 @@ typedef struct {
     int         pending_result_count;
     int         sequences_ready;
     int         sequences_done;
+    int         runtime_kv_prepared;
 
     float  *ws_d_pcm;
     bf16_t *ws_d_mel;
@@ -92,6 +93,8 @@ typedef struct {
     bf16_t *ws_d_proj1;
     int    *ws_d_pf_ids;
     bf16_t *ws_d_pf_input;
+    uint64_t ws_d_pf_ids_capacity;
+    uint64_t ws_d_pf_input_capacity;
     int    *ws_d_prev_ids;
     int    *ws_d_seq_lens;
     bf16_t *ws_d_batch_q;
@@ -115,6 +118,7 @@ typedef struct {
 } Engine;
 
 int   engine_init(Engine *eng, const char *model_dir);
+int   engine_prepare_runtime_kv_pool(Engine *eng);
 void  engine_free(Engine *eng);
 void  engine_reset_batch(Engine *eng);
 int   engine_submit(Engine *eng, const float *pcm, int num_samples);

@@ -1311,8 +1311,10 @@ void decoder_prefill_paged_batched(
         CUDA_CHECK(cudaMemcpy(d_dec_cu_seqlens, h_cu, (size_t) cu_need * sizeof(int),
                                cudaMemcpyHostToDevice));
         free(h_cu);
-        fprintf(stderr, "decoder FA2: enabled (seqs=%d tokens=%d max_seq=%d)\n",
-                num_seqs, total_tokens, max_seq_len);
+        if (decoder_profile_enabled()) {
+            fprintf(stderr, "decoder FA2: enabled (seqs=%d tokens=%d max_seq=%d)\n",
+                    num_seqs, total_tokens, max_seq_len);
+        }
     }
 
     for (int layer = 0; layer < num_layers; layer++) {

@@ -300,10 +300,12 @@ int kv_pool_warmup(int block_size, int num_layers, int kv_heads, int head_dim) {
     if (max_allowed <= already_used + KV_POOL_HEADROOM_BYTES) {
         fprintf(stderr,
                 "WARNING: VRAM cap %.0f%% (%zu MB) already exceeded by "
-                "existing allocations (%zu MB). KV pool will be minimal.\n",
+                "existing allocations (%zu MB) plus headroom (%zu MB). "
+                "KV pool will be minimal.\n",
                 vram_util * 100.0,
                 (size_t)(max_allowed / (1024ULL * 1024ULL)),
-                (size_t)(already_used / (1024ULL * 1024ULL)));
+                (size_t)(already_used / (1024ULL * 1024ULL)),
+                (size_t)(KV_POOL_HEADROOM_BYTES / (1024ULL * 1024ULL)));
         return 0;
     }
 
