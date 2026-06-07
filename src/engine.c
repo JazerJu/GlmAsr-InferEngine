@@ -19,6 +19,7 @@
 #define ENGINE_MAX_BATCHED_TOKENS 10000
 
 static int prompt_fixed_token_count(void);
+static int prompt_total_token_count(int user_prompt_tokens);
 static int feature_frames_from_samples(int num_samples);
 static int audio_tokens_from_feature_frames(int frames);
 
@@ -565,6 +566,13 @@ static int prompt_fixed_token_count(void) {
     return 8 + prompt_len;
 }
 
+static int prompt_total_token_count(int user_prompt_tokens) {
+    if (user_prompt_tokens < 0) {
+        user_prompt_tokens = 0;
+    }
+    return prompt_fixed_token_count() + user_prompt_tokens;
+}
+
 static int feature_frames_from_samples(int num_samples) {
     if (num_samples <= 0) {
         return 1;
@@ -608,10 +616,13 @@ static int is_eos(int token, const ModelConfig *cfg) {
 
 static int build_prompt_input_ids(const ModelConfig *cfg,
                                   int actual_audio_tokens,
+                                  const int *user_prompt_ids,
+                                  int num_user_prompt_ids,
                                   int **out_input_ids,
                                   int *out_total_seq) {
     int prompt_len = (int)(sizeof(k_transcribe_prompt_tokens) / sizeof(k_transcribe_prompt_tokens[0]));
-    int total_seq = prompt_fixed_token_count() + actual_audio_tokens;
+    int user_len = num_user_prompt_ids > 0 ? num_user_prompt_ids : 0;
+    int total_seq = prompt_total_token_count(user_len) + actual_audio_tokens;
     int *h_input_ids = malloc((size_t)total_seq * sizeof(int));
     int pos = 0;
 
@@ -630,6 +641,9 @@ static int build_prompt_input_ids(const ModelConfig *cfg,
     h_input_ids[pos++] = 10;
     for (int i = 0; i < prompt_len; i++) {
         h_input_ids[pos++] = k_transcribe_prompt_tokens[i];
+    }
+    for (int i = 0; i < user_len; i++) {
+        h_input_ids[pos++] = user_prompt_ids[i];
     }
     h_input_ids[pos++] = 59254;
     h_input_ids[pos++] = 10;
@@ -1254,7 +1268,10 @@ static int materialize_sequence_prompt(Engine *eng, Sequence *seq) {
     }
 
     start_ns = eng->profile.enabled ? engine_now_ns() : 0;
-    if (build_prompt_input_ids(cfg, actual_audio_tokens, &prompt_ids, &total_seq) != 0) {
+    if (build_prompt_input_ids(cfg, actual_audio_tokens,
+                               seq->user_prompt_token_ids,
+                               seq->num_user_prompt_tokens,
+                               &prompt_ids, &total_seq) != 0) {
         engine_profile_note_audio_free(eng, engine_audio_embed_bytes(cfg, actual_audio_tokens));
         cudaFree(audio_embeds);
         return -1;
@@ -1597,7 +1614,7 @@ static int prefill_batch(Engine *eng,
         int *prompt_ids = NULL;
         int prompt_len = 0;
         int total_seq = 0;
-        int replay = seq->n_generated;
+        int replay = seq->total_seq_len > 0 ? seq->n_generated : 0;
         int *combined_ids = NULL;
 
         if (replay < 0) {
@@ -1608,7 +1625,10 @@ static int prefill_batch(Engine *eng,
         }
         replay_counts[i] = replay;
 
-        CHECK(build_prompt_input_ids(cfg, audio_tokens[i], &prompt_ids, &prompt_len) == 0,
+        CHECK(build_prompt_input_ids(cfg, audio_tokens[i],
+                                     seq->user_prompt_token_ids,
+                                     seq->num_user_prompt_tokens,
+                                     &prompt_ids, &prompt_len) == 0,
               "build_prompt_input_ids failed for seq %d", seq->seq_id);
         total_seq = prompt_len + replay;
         combined_ids = (int *) malloc((size_t) total_seq * sizeof(*combined_ids));
@@ -2209,7 +2229,8 @@ void engine_profile_reset_run(Engine *eng) {
     engine_profile_reset(eng);
 }
 
-int engine_submit(Engine *eng, const float *pcm, int num_samples) {
+int engine_submit_with_prompt_ids(Engine *eng, const float *pcm, int num_samples,
+                                  const int *prompt_token_ids, int num_prompt_tokens) {
     ModelConfig *cfg;
     Sequence *seq;
     int slot_idx;
@@ -2242,7 +2263,10 @@ int engine_submit(Engine *eng, const float *pcm, int num_samples) {
     if (estimated_audio_tokens > ((cfg->max_audio_frames + 1) / 2 + 3) / 4) {
         estimated_audio_tokens = ((cfg->max_audio_frames + 1) / 2 + 3) / 4;
     }
-    estimated_prompt_tokens = prompt_fixed_token_count() + estimated_audio_tokens;
+    if (num_prompt_tokens < 0) {
+        num_prompt_tokens = 0;
+    }
+    estimated_prompt_tokens = prompt_total_token_count(num_prompt_tokens) + estimated_audio_tokens;
     estimated_total_tokens = estimated_prompt_tokens + cfg->max_new_tokens;
     estimated_total_blocks = (estimated_prompt_tokens + block_size - 1) / block_size;
     if (estimated_total_blocks < 1) {
@@ -2271,6 +2295,11 @@ int engine_submit(Engine *eng, const float *pcm, int num_samples) {
         engine_release_slot(eng, slot_idx);
         return -1;
     }
+    if (seq_set_user_prompt(seq, prompt_token_ids, num_prompt_tokens) != 0) {
+        seq_free(seq);
+        engine_release_slot(eng, slot_idx);
+        return -1;
+    }
 
     scheduler_add(&eng->scheduler, seq);
     eng->sequences_ready++;
@@ -2285,6 +2314,10 @@ int engine_submit(Engine *eng, const float *pcm, int num_samples) {
                                        &eng->profile.admission_ns_max);
     }
     return seq->seq_id;
+}
+
+int engine_submit(Engine *eng, const float *pcm, int num_samples) {
+    return engine_submit_with_prompt_ids(eng, pcm, num_samples, NULL, 0);
 }
 
 int engine_step(Engine *eng, EngineResult *results, int *n_results, int max_results) {
@@ -2383,7 +2416,7 @@ char *engine_transcribe(Engine *eng, const float *pcm, int num_samples) {
 
     prepare_single_request_kv_pool(m);
     audio_embeds = encode_audio(eng, pcm, num_samples, &actual_audio_tokens);
-    CHECK(build_prompt_input_ids(cfg, actual_audio_tokens, &h_input_ids, &total_seq) == 0,
+    CHECK(build_prompt_input_ids(cfg, actual_audio_tokens, NULL, 0, &h_input_ids, &total_seq) == 0,
           "Failed to build prompt token IDs");
 
     engine_reserve_prefill_workspace(eng, (uint64_t)total_seq);

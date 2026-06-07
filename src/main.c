@@ -77,6 +77,8 @@ static void free_path_array(char **paths, int count) {
 static int process_audio_paths_continuously(Engine *eng,
                                             const char **audio_paths,
                                             int num_audio_paths,
+                                            const int *prompt_token_ids,
+                                            int num_prompt_token_ids,
                                             AudioRequest *requests,
                                             char **texts_by_request,
                                             int *tokens_by_request) {
@@ -115,7 +117,9 @@ static int process_audio_paths_continuously(Engine *eng,
                 continue;
             }
 
-            seq_id = engine_submit(eng, pcm, num_samples);
+            seq_id = engine_submit_with_prompt_ids(eng, pcm, num_samples,
+                                                   prompt_token_ids,
+                                                   num_prompt_token_ids);
             free(pcm);
 
             if (seq_id < 0) {
@@ -214,6 +218,53 @@ static int ensure_request_capacity(AudioRequest **requests,
     }
 
     *capacity = needed;
+    return 0;
+}
+
+static int parse_prompt_ids_command(const char *line, int **out_ids, int *out_count) {
+    const char *p = line;
+    char *end = NULL;
+    long count;
+    int *ids = NULL;
+
+    if (out_ids == NULL || out_count == NULL) {
+        return -1;
+    }
+    *out_ids = NULL;
+    *out_count = 0;
+
+    while (*p == ' ') {
+        p++;
+    }
+    count = strtol(p, &end, 10);
+    if (end == p || count < 0 || count > 4096) {
+        return -1;
+    }
+    p = end;
+    if (count == 0) {
+        return 0;
+    }
+
+    ids = (int *) malloc((size_t) count * sizeof(int));
+    if (ids == NULL) {
+        return -1;
+    }
+    for (long i = 0; i < count; i++) {
+        long value;
+        while (*p == ' ') {
+            p++;
+        }
+        value = strtol(p, &end, 10);
+        if (end == p || value < 0 || value > 1000000) {
+            free(ids);
+            return -1;
+        }
+        ids[i] = (int) value;
+        p = end;
+    }
+
+    *out_ids = ids;
+    *out_count = (int) count;
     return 0;
 }
 
@@ -357,7 +408,9 @@ static int run_oneshot(int argc, char *argv[]) {
 
         gettimeofday(&t_start, NULL);
 
-        if (process_audio_paths_continuously(eng, audio_paths, num_audio_paths, requests, texts_by_request, tokens_by_request) != 0) {
+        if (process_audio_paths_continuously(eng, audio_paths, num_audio_paths,
+                                             NULL, 0,
+                                             requests, texts_by_request, tokens_by_request) != 0) {
             free_text_array(texts_by_request, num_audio_paths);
             free(requests);
             free(texts_by_request);
@@ -410,6 +463,7 @@ static int run_oneshot(int argc, char *argv[]) {
 /*  Protocol:                                                         */
 /*    stdin  → LOAD <model_dir>                                       */
 /*    stdin  → MEL <mel_filters_path>                                 */
+/*    stdin  → PROMPT_IDS <n> <id0> ... <idN-1>  (optional)           */
 /*    stdin  → BATCH <n_samples>                                      */
 /*    stdin  → <path_0>  (one per line)                               */
 /*    stdin  → ...                                                    */
@@ -442,6 +496,8 @@ static int run_daemon(void) {
     int batch_capacity = 0;
     int batch_count = 0;
     int stored_paths = 0;
+    int *batch_prompt_ids = NULL;
+    int batch_prompt_len = 0;
 
     eng = calloc(1, sizeof(*eng));
     if (!eng) {
@@ -488,6 +544,19 @@ static int run_daemon(void) {
                 printf("READY\n");
                 continue;
             }
+            printf("READY\n");
+
+        } else if (strncmp(line, "PROMPT_IDS ", 11) == 0) {
+            int *new_prompt_ids = NULL;
+            int new_prompt_len = 0;
+            if (parse_prompt_ids_command(line + 11, &new_prompt_ids, &new_prompt_len) != 0) {
+                fprintf(stderr, "ERROR: invalid PROMPT_IDS command\n");
+                printf("READY\n");
+                continue;
+            }
+            free(batch_prompt_ids);
+            batch_prompt_ids = new_prompt_ids;
+            batch_prompt_len = new_prompt_len;
             printf("READY\n");
 
         } else if (strncmp(line, "BATCH ", 6) == 0) {
@@ -560,7 +629,9 @@ static int run_daemon(void) {
 
                 gettimeofday(&t_start, NULL);
 
-                if (process_audio_paths_continuously(eng, input_paths, batch_count, requests, texts_by_request, tokens_by_request) != 0) {
+                if (process_audio_paths_continuously(eng, input_paths, batch_count,
+                                                     batch_prompt_ids, batch_prompt_len,
+                                                     requests, texts_by_request, tokens_by_request) != 0) {
                     free_text_array(texts_by_request, batch_count);
                     free(texts_by_request);
                     free(tokens_by_request);
@@ -620,6 +691,7 @@ next_cmd:
     /* Cleanup */
     if (engine_loaded) engine_free(eng);
     free_path_array(paths, stored_paths);
+    free(batch_prompt_ids);
     free(requests);
     free(paths);
     free(eng);

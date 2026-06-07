@@ -22,6 +22,8 @@ typedef struct {
     int        estimated_prompt_tokens;
     int        estimated_total_tokens;
     int        estimated_total_blocks;
+    int       *user_prompt_token_ids;
+    int        num_user_prompt_tokens;
 
     /* Prompt: text tokens + audio placeholder + audio embeds */
     int       *prompt_token_ids;   /* host: full prompt (text + pad placeholders) */
@@ -49,6 +51,8 @@ void seq_init(Sequence *s, int seq_id, int slot_idx, int max_new_tokens);
 int seq_set_audio(Sequence *s, const float *pcm, int num_samples,
                   int estimated_audio_tokens, int estimated_prompt_tokens,
                   int estimated_total_tokens, int estimated_total_blocks);
+
+int seq_set_user_prompt(Sequence *s, const int *token_ids, int num_tokens);
 
 void seq_set_prompt(Sequence *s, const int *token_ids, int num_prompt,
                      int num_audio_tokens, bf16_t *audio_embeds_gpu);

@@ -44,6 +44,29 @@ int seq_set_audio(Sequence *s, const float *pcm, int num_samples,
     return 0;
 }
 
+int seq_set_user_prompt(Sequence *s, const int *token_ids, int num_tokens) {
+    if (s == NULL) {
+        return -1;
+    }
+
+    free(s->user_prompt_token_ids);
+    s->user_prompt_token_ids = NULL;
+    s->num_user_prompt_tokens = 0;
+
+    if (token_ids == NULL || num_tokens <= 0) {
+        return 0;
+    }
+
+    s->user_prompt_token_ids = (int *) malloc((size_t) num_tokens * sizeof(int));
+    if (s->user_prompt_token_ids == NULL) {
+        return -1;
+    }
+
+    memcpy(s->user_prompt_token_ids, token_ids, (size_t) num_tokens * sizeof(int));
+    s->num_user_prompt_tokens = num_tokens;
+    return 0;
+}
+
 void seq_set_prompt(Sequence *s, const int *token_ids, int num_prompt,
                     int num_audio_tokens, bf16_t *audio_embeds_gpu) {
     if (s == NULL) {
@@ -72,6 +95,7 @@ void seq_free(Sequence *s) {
         return;
     }
 
+    free(s->user_prompt_token_ids);
     free(s->prompt_token_ids);
     free(s->generated_ids);
     free(s->output_text);

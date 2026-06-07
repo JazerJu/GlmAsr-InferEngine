@@ -122,6 +122,8 @@ int   engine_prepare_runtime_kv_pool(Engine *eng);
 void  engine_free(Engine *eng);
 void  engine_reset_batch(Engine *eng);
 int   engine_submit(Engine *eng, const float *pcm, int num_samples);
+int   engine_submit_with_prompt_ids(Engine *eng, const float *pcm, int num_samples,
+                                    const int *prompt_token_ids, int num_prompt_tokens);
 int   engine_step(Engine *eng, EngineResult *results, int *n_results, int max_results);
 void  engine_profile_report_run(Engine *eng, const char *scope);
 void  engine_profile_reset_run(Engine *eng);
