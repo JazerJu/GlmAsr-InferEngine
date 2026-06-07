@@ -14,7 +14,7 @@ static int scheduler_prefix_tokens(const Sequence *seq) {
     prompt_tokens = seq->num_prompt_tokens > 0 ?
                     seq->num_prompt_tokens : seq->estimated_prompt_tokens;
     replay_tokens = prompt_tokens;
-    if (seq->n_generated > 0) {
+    if (seq->total_seq_len > 0 && seq->n_generated > 0) {
         replay_tokens += seq->n_generated;
     }
     if (seq->total_seq_len > replay_tokens) {
