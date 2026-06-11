@@ -46,8 +46,6 @@ Common architecture targets:
 | RTX 40 series | `-DGLMASR_CUDA_ARCH=sm_89` | `cutedsl_fa/fa2_kernel_sm89.py` |
 | RTX 30 series | `-DGLMASR_CUDA_ARCH=sm_86` | `cutedsl_fa/fa2_kernel_sm89.py`, compiled with `GLMASR_CUTEDSL_SM89_ARCH=sm_86` |
 
-For driver 570 / CUDA 12.8 distribution, build RTX 30/40 series bridges with a CUDA 12.x CuteDSL backend. A CUDA 13.x CuteDSL backend emits artifacts that require a CUDA 13-capable NVIDIA driver.
-
 ## Infer-engine vs vLLM Benchmark
 
 The most important benchmark for this repository is the same-data comparison against vLLM, not an isolated RTFx number.

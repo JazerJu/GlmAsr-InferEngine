@@ -45,8 +45,6 @@ cutedsl_fa/fa2_bridge.so
 | RTX 40 系 | `-DGLMASR_CUDA_ARCH=sm_89` | `cutedsl_fa/fa2_kernel_sm89.py` |
 | RTX 30 系 | `-DGLMASR_CUDA_ARCH=sm_86` | `cutedsl_fa/fa2_kernel_sm89.py`，通过 `GLMASR_CUTEDSL_SM89_ARCH=sm_86` 编译 |
 
-如果面向 driver 570 / CUDA 12.8 分发，构建 30/40 系 bridge 时应使用 CUDA 12.x 的 CuteDSL 后端；CUDA 13.x CuteDSL 后端会生成需要 CUDA 13-capable driver 的 artifact。
-
 # 2.Infer-engine vs vLLM benchmark
 
 因为VLLM的glm-asr backend处理音频时会默认pad至30s，因此benchmark时Infer-engine会进行同样的操作。
