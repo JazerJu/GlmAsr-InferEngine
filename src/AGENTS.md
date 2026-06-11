@@ -15,7 +15,6 @@ C/CUDA-facing host implementation of model loading, scheduler, KV pool managemen
 - `safetensors.c`: safetensors parser, JSON header extraction, mmap data section to GPU tensors.
 - `tokenizer.c`: BPE tokenizer, `vocab.json`, `added_tokens`, byte-level fallback decode.
 - `audio_io.c`: audio file loading, raw PCM `.bin` via `load_pcm_f32_file`, `.wav` via `load_wav_file` (dr_wav), dispatched by extension in `load_audio_file`.
-- `../scheduler_test.c`: standalone scheduler-focused test. It still needs `src/kv_pool.c`, `src/scheduler.c`, `src/sequence.c`, `-Iinclude`, and the CUDA include directory to compile.
 
 ## WHERE TO LOOK
 
@@ -39,7 +38,6 @@ C/CUDA-facing host implementation of model loading, scheduler, KV pool managemen
 
 ## VERIFICATION
 
-- `scheduler.c` / `sequence.c` / `kv_pool.c`: compile and run `scheduler_test.c` with the matching `src/*.c` files and CUDA include path.
 - `main.c`: if audio loading changed, test both raw PCM, `.wav`, and an `ffmpeg` path such as `.mp3`.
 - `model.c`: validate on a real `config.json`; parser changes are easy to get wrong with nested sections.
 - `engine.c`: prefer an end-to-end smoke test because the orchestration code touches most subsystems.

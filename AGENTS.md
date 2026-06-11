@@ -10,11 +10,11 @@ This file should stay focused on repo-wide guidance. Put directory-specific deta
 
 ```
 Infer-engine/
-├── Makefile              # nvcc sm_120, CUDA 12.8, cuBLAS/cuFFT/cudart
-├── scheduler_test.c      # Standalone scheduler unit test (no make target; manual compile)
-├── eval_batch_test.py    # Batch eval script (daemon mode, LibriSpeech-style)
-├── test_prompt.py        # Quick tokenizer/prompt sanity check
-├── convert_ref.py        # Reference conversion utility
+├── CMakeLists.txt        # CUDA 12.8 CMake build, GLMASR_CUDA_ARCH selects sm_120/sm_89/sm_86
+├── transcribe_librispeech.py  # Public benchmark/transcription entry point
+├── tools/
+│   ├── eval_batch_test.py    # Internal mixed-length benchmark helper
+│   └── eval_batch_pad30.py   # Internal pad30 benchmark/data-prep helper
 ├── third_party/
 │   └── dr_wav.h          # Single-header WAV decoder (dr_wav implementation in audio_io.c)
 ├── include/              # C ABI headers + dual-ABI bridge (see include/AGENTS.md)
@@ -60,13 +60,12 @@ Infer-engine/
 | Fix tokenizer issue | `src/tokenizer.c` | added_tokens (ids 59247-59263) still broken |
 | Add paged attention optimization | `cuda/paged_kv.cu` | Block-based layout, warp shuffle reductions |
 | Enable native NVFP4 GEMM | `cuda/nvfp4_cutlass.cu` | Set `GLMASR_USE_CUTLASS_NVFP4=1` |
-| Change build flags/arch | `Makefile` | nvcc sm_120, -O2, CUDA 12.8 hardcoded paths |
+| Change build flags/arch | `CMakeLists.txt` | CUDA 12.8, `GLMASR_CUDA_ARCH` cache variable |
 | Add audio format support | `src/audio_io.c` + `include/audio_io.h` | WAV via dr_wav, raw PCM fallback |
-| Run scheduler unit tests | `scheduler_test.c` (root) | No make target; manual compile |
 
 ## PREREQUISITES
 
-- CUDA toolkit is expected at `/usr/local/cuda-12.8/`; both `Makefile` and some `src/*.c` files include this path directly.
+- CUDA toolkit is expected at `/usr/local/cuda-12.8/`; `CMakeLists.txt` exposes this as `CUDA_ROOT`.
 - Build target is `sm_120`; this repo is currently tuned for RTX 50 series / Blackwell.
 - `ffmpeg` is only required when the audio input is not raw `.bin` / `.wav` / float PCM. `.mp3` and other formats go through `ffmpeg` in `src/main.c`; `.wav` files are decoded natively via `dr_wav`.
 - Runtime validation that exercises CUDA paths needs a working NVIDIA driver plus a GPU that supports the compiled arch.
@@ -152,7 +151,7 @@ Infer-engine/
 4. **`warpSize` device builtin** — Linkage error across separate compilation. Use `#define WARP_SIZE 32`.
 5. **`parse_nested_int` without brace tracking** — Exits early on nested JSON objects. Track depth.
 6. **Modifying shared pointers in config parser** — Each section needs its own `const char *` cursor.
-7. **Hardcoded CUDA paths** — `Makefile` uses `/usr/local/cuda-12.8/` absolute paths.
+7. **Hardcoded CUDA paths** — prefer `CMakeLists.txt` cache variables such as `CUDA_ROOT`.
 
 ## KNOWN ISSUES
 
@@ -216,9 +215,8 @@ Infer-engine/
 ## COMMANDS
 
 ```bash
-make                                  # Incremental build
-make clean && make                    # Full rebuild
-make run                              # Run with default test paths
+cmake -S . -B build_cmake -DCUDA_ROOT=/usr/local/cuda-12.8 -DGLMASR_CUDA_ARCH=sm_120
+cmake --build build_cmake -j
 ./glm_asr_infer --daemon              # Daemon mode (stdin/stdout protocol)
 ./glm_asr_infer --model DIR --audio FILE --mel-filters FILE  # One-shot mode
 compute-sanitizer --tool memcheck ./glm_asr_infer ...  # CUDA memory check
@@ -237,7 +235,7 @@ GLMASR_ENCODER_FA_PIPELINED=1 \
 GLMASR_ENCODER_FA_VLLM=1 \
 GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 \
 GLMASR_ENCODER_FA_MIN_SEQ=1 \
-python3 eval_batch_test.py \
+python3 tools/eval_batch_test.py \
   --engine ./glm_asr_infer \
   --model $MODEL_BF16 \
   --mel /data/fwsr/glm-asr/output/mel_filters.bin \
@@ -251,22 +249,15 @@ GLMASR_ENCODER_FA_PIPELINED=1 \
 GLMASR_ENCODER_FA_VLLM=1 \
 GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 \
 GLMASR_ENCODER_FA_MIN_SEQ=1 \
-python3 eval_batch_pad30.py --model $MODEL_BF16
+python3 tools/eval_batch_pad30.py --model $MODEL_BF16
 
 # Quick smoke test
-python3 eval_batch_test.py \
+python3 tools/eval_batch_test.py \
   --engine ./glm_asr_infer \
   --model $MODEL_BF16 \
   --mel /data/fwsr/glm-asr/output/mel_filters.bin \
   --start 9 --num 4
 
-# Encoder attention microbench (kernel-only curve; no decoder)
-make bench
-./encoder_attn_bench --seqs 512,768,1024,1280,1499 --warmup 20 --iters 100
-
-# TMA/cp.async copy microbench for encoder K/V tile shapes
-make tma-bench
-./tma_copy_bench 20000
 ```
 
 ## ORCHESTRATOR / TASK QUEUE / LIVE SESSIONS
@@ -393,7 +384,7 @@ nsys profile --trace=cuda,nvtx --output=/tmp/ie_pad30_enc --force-overwrite=true
   bash -c 'GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_MAX_NEW_TOKENS=1 \
     GLMASR_ENCODER_FA_PIPELINED=1 GLMASR_ENCODER_FA_VLLM=1 \
     GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 GLMASR_ENCODER_FA_MIN_SEQ=1 \
-    python3 eval_batch_pad30.py --model '"$MODEL_BF16"
+    python3 tools/eval_batch_pad30.py --model '"$MODEL_BF16"
 
 # Export kernel CSV
 nsys stats --report cuda_gpu_kern_sum /tmp/ie_pad30_enc.nsys-rep
@@ -430,7 +421,7 @@ $NCU --kernel-name "regex:flash_fwd_kernel" --launch-skip 0 --launch-count 1 \
     GLMASR_VRAM_UTIL=0.9 GLMASR_MAX_SEQS=256 GLMASR_MAX_NEW_TOKENS=1 \
     GLMASR_ENCODER_FA_PIPELINED=1 GLMASR_ENCODER_FA_VLLM=1 \
     GLMASR_ENCODER_FA_LONG_MIN_SEQ=1 GLMASR_ENCODER_FA_MIN_SEQ=1 \
-    python3 eval_batch_pad30.py --model $MODEL_BF16"
+    python3 tools/eval_batch_pad30.py --model $MODEL_BF16"
 mv cutedsl_fa/fa2_bridge.so.bak cutedsl_fa/fa2_bridge.so
 
 # Profile CuteDSL TMA kernel
@@ -544,9 +535,8 @@ check that `-Wl,-rpath,$TVMFFI_DIR` is present — missing rpath causes silent
 
 ## VERIFICATION
 
-- Build system / headers: run `make`.
-- Scheduler-only host logic: compile and run `scheduler_test.c` against `src/kv_pool.c src/scheduler.c src/sequence.c` with both `-Iinclude` and the CUDA include directory.
-- CUDA kernel or memory-layout changes: run `make`, then prefer a targeted inference smoke test; use `compute-sanitizer --tool memcheck` for suspicious memory issues.
+- Build system / headers: run `cmake -S . -B build_cmake ... && cmake --build build_cmake -j`.
+- CUDA kernel or memory-layout changes: run the CMake build, then prefer a targeted inference smoke test; use `compute-sanitizer --tool memcheck` for suspicious memory issues.
 - CLI / audio-loading changes: test one raw PCM input and one `ffmpeg`-decoded input path if the change touched `src/main.c`.
 - Header ABI changes: verify both C callers in `src/` and CUDA callers in `cuda/` still compile; dual-ABI mismatches are a common failure mode here.
 - Audio I/O changes: test both `.wav` and raw `.bin` PCM paths through `load_audio_file`.
@@ -555,7 +545,6 @@ check that `-Wl,-rpath,$TVMFFI_DIR` is present — missing rpath causes silent
 
 - Weight store uses linear scan O(n) with first-char fast reject — fine for 1361 tensors
 - Legacy `KVCache` (contiguous) kept alongside paged `KVPool` for backward compat
-- `scheduler_test.c` is a standalone host-side scheduler unit test, but it still depends on `src/kv_pool.c` and CUDA headers
 - Model requires ~2.5GB BF16 weights (fits 16GB VRAM); NVFP4 variant available but slower without w4a16 quantization
 - Encoder handles up to 1500 tokens (30s audio → 3000 mel → conv stride 2)
 - Max decoder sequence: 19 (text prompt) + audio_tokens + 500 (max_new_tokens)

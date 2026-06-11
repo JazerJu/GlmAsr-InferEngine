@@ -1,9 +1,9 @@
 """
 LibriSpeech evaluation script for GLM-ASR C inference engine.
 
-Reads FLAC audio directly from HuggingFace arrow cache (no HF download needed),
-exports as raw float32 PCM, and runs the C engine in daemon mode (single process,
-model loaded once, multiple batches via stdin/stdout).
+Reads audio from a local HuggingFace Arrow cache when available, otherwise falls
+back to datasets.load_dataset(). Exports selected rows as raw float32 PCM and
+runs the C engine in daemon mode.
 
 Usage:
     python3 eval_batch_test.py --split test.clean --num 4
@@ -18,13 +18,15 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Any
 
 import numpy as np
-import pyarrow as pa
 import soundfile as sf
 
 
 HF_CACHE = "/data/.cache/huggingface"
+HF_DATASET = "hf-audio/esb-datasets-test-only-sorted"
+HF_CONFIG = "librispeech"
 ARROW_DIR = os.path.join(
     HF_CACHE,
     "datasets/hf-audio___esb-datasets-test-only-sorted/librispeech/0.0.0/f04e38ac30d7f497f7cb58a29c4996e81f2c4e67",
@@ -43,7 +45,9 @@ MAX_AUDIO_SECS = 30.0
 ENGINE_MAX_BATCH = 0
 
 
-def load_arrow_table(split: str) -> pa.Table:
+def load_arrow_table(split: str) -> Any:
+    import pyarrow as pa
+
     filename = SPLIT_TO_FILE.get(split)
     if not filename:
         print(f"Unknown split: {split}. Available: {list(SPLIT_TO_FILE.keys())}")
@@ -59,6 +63,19 @@ def load_arrow_table(split: str) -> pa.Table:
     return reader.read_all()
 
 
+def try_load_arrow_table(split: str, arrow_dir: str) -> Any | None:
+    filename = SPLIT_TO_FILE.get(split)
+    if not filename:
+        return None
+    path = os.path.join(arrow_dir, filename)
+    if not os.path.exists(path):
+        return None
+    import pyarrow as pa
+
+    reader = pa.ipc.open_stream(path)
+    return reader.read_all()
+
+
 def decode_flac_to_f32(flac_bytes: bytes) -> tuple[np.ndarray, int]:
     """Decode FLAC bytes from arrow to mono float32 numpy array."""
     import io
@@ -69,6 +86,42 @@ def decode_flac_to_f32(flac_bytes: bytes) -> tuple[np.ndarray, int]:
         data = data.mean(axis=1)
 
     return data.astype(np.float32), sr
+
+
+def decode_audio_value(audio_value) -> tuple[np.ndarray, int]:
+    """Decode a HF datasets audio field into mono float32 PCM."""
+    if isinstance(audio_value, dict):
+        if audio_value.get("array") is not None:
+            data = np.asarray(audio_value["array"], dtype=np.float32)
+            sr = int(audio_value.get("sampling_rate") or 16000)
+        elif audio_value.get("bytes") is not None:
+            data, sr = decode_flac_to_f32(audio_value["bytes"])
+        elif audio_value.get("path"):
+            data, sr = sf.read(audio_value["path"])
+            data = np.asarray(data, dtype=np.float32)
+        else:
+            raise ValueError(f"Unsupported audio field keys: {sorted(audio_value.keys())}")
+    else:
+        raise TypeError(f"Unsupported audio field type: {type(audio_value)!r}")
+
+    if data.ndim == 2:
+        data = data.mean(axis=1)
+    return np.asarray(data, dtype=np.float32), sr
+
+
+def load_hf_dataset(dataset: str, config: str, split: str, cache_dir: str):
+    try:
+        from datasets import Audio, load_dataset
+    except ImportError as exc:
+        raise SystemExit(
+            "Missing dependency: datasets. Install it with `pip install datasets soundfile pyarrow` "
+            "or pre-populate the local Arrow cache."
+        ) from exc
+
+    ds = load_dataset(dataset, config, split=split, cache_dir=cache_dir)
+    if "audio" in ds.features:
+        ds = ds.cast_column("audio", Audio(decode=False))
+    return ds
 
 
 def parse_engine_output(lines: list[str], bin_files: list[str]) -> dict[str, str]:
@@ -159,6 +212,14 @@ class EngineDaemon:
 def main():
     parser = argparse.ArgumentParser(description="Evaluate GLM-ASR on LibriSpeech")
     parser.add_argument("--split", default="test.clean", help="Dataset split")
+    parser.add_argument("--dataset", default=HF_DATASET, help="HuggingFace dataset id")
+    parser.add_argument("--dataset-config", default=HF_CONFIG, help="HuggingFace dataset config")
+    parser.add_argument("--hf-cache", default=HF_CACHE, help="HuggingFace cache directory")
+    parser.add_argument(
+        "--arrow-dir",
+        default=ARROW_DIR,
+        help="Use this local Arrow directory when present before falling back to datasets.load_dataset",
+    )
     parser.add_argument("--num", type=int, default=4, help="Number of samples")
     parser.add_argument("--start", type=int, default=0, help="Start index")
     parser.add_argument(
@@ -179,14 +240,26 @@ def main():
     args = parser.parse_args()
 
     total_start_time = time.time()
-    print(f"Loading {args.split} from arrow cache...")
-    table = load_arrow_table(args.split)
-    total = table.num_rows
+    table = try_load_arrow_table(args.split, args.arrow_dir)
+    ds = None
+    if table is not None:
+        print(f"Loading {args.split} from local Arrow cache: {args.arrow_dir}")
+        total = table.num_rows
+    else:
+        print(
+            f"Loading {args.dataset}/{args.dataset_config} split={args.split} "
+            f"via HuggingFace datasets..."
+        )
+        ds = load_hf_dataset(args.dataset, args.dataset_config, args.split, args.hf_cache)
+        total = len(ds)
     print(f"  {total} total rows")
 
-    audio_col = table.column("audio")
-    text_col = table.column("text")
-    length_col = table.column("audio_length_s")
+    if table is not None:
+        audio_col = table.column("audio")
+        text_col = table.column("text")
+        length_col = table.column("audio_length_s") if "audio_length_s" in table.column_names else None
+    else:
+        audio_col = text_col = length_col = None
 
     start = args.start
     if args.all:
@@ -203,16 +276,30 @@ def main():
     skipped = 0
 
     for i in range(start, end):
-        audio_dict = audio_col[i].as_py()
-        text = text_col[i].as_py()
-        length_s = length_col[i].as_py()
+        if table is not None:
+            audio_value = audio_col[i].as_py()
+            text = text_col[i].as_py()
+            if length_col is not None:
+                length_s = float(length_col[i].as_py())
+            else:
+                pcm_probe, sr_probe = decode_audio_value(audio_value)
+                length_s = len(pcm_probe) / float(sr_probe)
+                audio_value = {"array": pcm_probe, "sampling_rate": sr_probe}
+        else:
+            row = ds[i]
+            audio_value = row["audio"]
+            text = row.get("text") or row.get("sentence") or row.get("transcript") or ""
+            length_s = float(row.get("audio_length_s") or 0.0)
 
+        pcm, sr = decode_audio_value(audio_value)
+        if length_s <= 0.0:
+            length_s = len(pcm) / float(sr)
         if length_s > MAX_AUDIO_SECS:
             print(f"  [SKIP] row {i}: {length_s:.1f}s exceeds {MAX_AUDIO_SECS}s limit")
             skipped += 1
             continue
-
-        pcm, sr = decode_flac_to_f32(audio_dict["bytes"])
+        if sr != 16000:
+            raise RuntimeError(f"Expected 16 kHz audio after dataset decode, got {sr} Hz at row {i}")
         bin_path = os.path.join(tmp_dir, f"sample_{i}.bin")
         pcm.tofile(bin_path)
 
