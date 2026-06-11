@@ -67,6 +67,7 @@ PY
 TVMFFI_INC="${PY_PATHS[0]}"
 TVMFFI_LIB="${PY_PATHS[1]}"
 CUTLASS_STATIC="${PY_PATHS[2]}"
+TVMFFI_RPATH="${GLMASR_TVMFFI_RPATH:-$TVMFFI_LIB}"
 
 echo "==> Patching CUTLASS DSL static runtime"
 PATCH_DIR="build_bridge/patched_cuda_dialect"
@@ -91,6 +92,6 @@ gcc -shared -fPIC -O2 -o fa2_bridge.so \
   -I"$CUDA_ROOT/include" -I"$TVMFFI_INC" \
   -L"$CUDA_ROOT/lib64" "$TVMFFI_LIB/libtvm_ffi.so" build_bridge/libpatched3.a \
   -lcuda -lcudart -ldl -lm -lpthread \
-  -Wl,-rpath,"$TVMFFI_LIB"
+  -Wl,-rpath,"$TVMFFI_RPATH"
 
 echo "==> Built cutedsl_fa/fa2_bridge.so"
